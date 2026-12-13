@@ -250,6 +250,16 @@ jobs:
         # ── 必须关闭：否则容器内没网 ──
         scripts/config --disable ANDROID_PARANOID_NETWORK
 
+        # ── 必须关闭：模块签名 ──
+        # 原厂 defconfig 是 CONFIG_MODULE_SIG_FORCE=y，强制校验模块签名。
+        # 我们用自签密钥编译，一加签名的 vendor 模块（WiFi/相机等）会被拒绝加载。
+        # 关掉后 vendor 模块可正常加载，同时也不再需要编译 scripts/sign-file
+        # （该文件在 OpenSSL 3.0 下有兼容问题）。
+        scripts/config --disable MODULE_SIG
+        scripts/config --disable MODULE_SIG_FORCE
+        scripts/config --disable MODULE_SIG_ALL
+        scripts/config --disable MODULE_SIG_SHA512
+
         # ── 缩小产物（4.9 无 CC_WERROR）──
         scripts/config --disable DEBUG_INFO
 
@@ -392,8 +402,12 @@ jobs:
             -j$(nproc) 2>&1 | tee build.log
         else
           export PATH="$GITHUB_WORKSPACE/ndk-gcc/bin:$PATH"
+          # HOSTCFLAGS 必须带 -fcommon：GCC 10+ 默认 -fno-common，
+          # 会导致 scripts/dtc 的 yylloc 重复定义而链接失败。
+          # 这里保留 4.9 Makefile 的默认值并追加 -fcommon。
           make ARCH=arm64 \
             CROSS_COMPILE=aarch64-linux-android- \
+            HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
             -j$(nproc) 2>&1 | tee build.log
         fi
 
