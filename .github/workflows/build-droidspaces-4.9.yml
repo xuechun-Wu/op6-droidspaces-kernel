@@ -367,14 +367,12 @@ jobs:
         scripts/config --set-str LOCALVERSION "-perf+"
         scripts/config --disable LOCALVERSION_AUTO
 
-        # ── 设备树：Image.gz-dtb 只追加基表 sdm845-v2.1 ──
-        # 一加 6 的 DT 是两段式：
-        #   boot.img 尾部 = sdm845-v2.1.dtb（高通基表）
-        #   dtbo 分区   = enchilada-*-overlay.dtbo（/plugin/ 叠加片，我们不刷）
-        # 不指定这个 NAME 时，boot/Makefile 用 `find dts -name *.dtb` 兜底，
-        # 等于把整棵树的 dtb 都塞进内核尾部，既没必要也会连带编译
-        # 树里已损坏的参考板。显式锁定基表即可。
-        scripts/config --set-str BUILD_ARM64_APPENDED_DTB_IMAGE_NAMES "sdm845-v2.1"
+        # ── 设备树：不回填 NAMES，交给 boot/Makefile 的 find 兜底 ──
+        # 刻意不设 CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE_NAMES：
+        # 该值会被 dts/Makefile 拼成 $(boot)/dts/<name>.dtb，而我们的
+        # 基表在 $(boot)/dts/qcom/ 下，填裸名会变成找不到目标而报
+        # "No rule to make target"。只要 dtb 列表里只剩一项，find
+        # 兜底的结果就必然只有 sdm845-v2.1.dtb。
 
         # ── 可选：CPU 与进程数限制 ──
         if [ "${{ github.event.inputs.enable_limits }}" = "On" ]; then
@@ -410,11 +408,8 @@ jobs:
         echo "=== cmdline ==="
         grep CONFIG_CMDLINE .config || echo "(无 CONFIG_CMDLINE)"
 
-        echo "=== 设备树打包项（应只有 sdm845-v2.1，且无 DT_OVERLAY）==="
+        echo "=== 设备树打包项（DT_OVERLAY 应为未设置）==="
         grep -E "BUILD_ARM64_APPENDED_DTB|BUILD_ARM64_DT_OVERLAY" .config || echo "(DT_OVERLAY 未设置，符合预期)"
-        grep -q '^CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE_NAMES="sdm845-v2.1"' .config \
-          && echo "OK: 只追加 sdm845-v2.1.dtb" \
-          || { echo "::error::DTB 名称未生效"; exit 1; }
 
     - name: Apply Droidspaces patches
       run: |
@@ -687,6 +682,15 @@ jobs:
 
         echo "--- 产物检查 ---"
         ls -la arch/arm64/boot/Image* || true
+
+        # 校验基表确实拼进了内核尾部：Image.gz-dtb 一定比 Image.gz 大
+        if [ -f arch/arm64/boot/Image.gz-dtb ] && [ -f arch/arm64/boot/Image.gz ]; then
+          a=$(stat -c%s arch/arm64/boot/Image.gz)
+          b=$(stat -c%s arch/arm64/boot/Image.gz-dtb)
+          echo "Image.gz=$a  Image.gz-dtb=$b  dtb=$((b-a)) 字节"
+          [ "$b" -gt "$a" ] || { echo "::error::dtb 未附加到内核尾部"; exit 1; }
+        fi
+
         if [ ! -f arch/arm64/boot/Image.gz-dtb ] && [ ! -f arch/arm64/boot/Image.gz ]; then
           echo "::error::未生成内核镜像"
           tail -80 build.log
