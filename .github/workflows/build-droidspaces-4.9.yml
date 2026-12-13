@@ -3,22 +3,6 @@ name: Build Droidspaces Kernel (OnePlus 6 / 4.9.179)
 on:
   workflow_dispatch:
     inputs:
-      toolchain:
-        description: "工具链"
-        required: true
-        type: choice
-        options:
-          - 'gcc49'
-          - 'clang'
-        default: 'gcc49'
-      with_techpack_audio:
-        description: "补 techpack_audio（有声音）"
-        required: true
-        type: choice
-        options:
-          - 'Yes'
-          - 'No'
-        default: 'Yes'
       enable_limits:
         description: "启用 --cpus / --pids-limit (CFS_BANDWIDTH + CGROUP_PIDS)"
         required: true
@@ -52,20 +36,128 @@ jobs:
           https://github.com/OnePlusOSS/android_kernel_oneplus_sdm845 \
           kernel-op6
         echo "::endgroup::"
-
-        echo "--- 内核版本 ---"
         head -5 kernel-op6/Makefile
 
     - name: Add techpack_audio
-      if: github.event.inputs.with_techpack_audio == 'Yes'
       run: |
         echo "::group::Clone techpack_audio @ oneplus/SDM845_Q_10.0"
         git clone --depth=1 -b oneplus/SDM845_Q_10.0 \
           https://github.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio \
           kernel-op6/techpack/audio
         echo "::endgroup::"
-        echo "--- techpack 子目录 ---"
         ls -la kernel-op6/techpack/
+
+    - name: Create drivers/oneplus stub
+      run: |
+        cd kernel-op6
+        # OnePlus OSS 发布缺失整个 drivers/oneplus/ 目录，但：
+        #   drivers/Kconfig:215  -> source "drivers/oneplus/Kconfig"
+        #   drivers/Makefile:184 -> obj-y += oneplus/
+        # 且 6 个内核文件引用其中的头文件：
+        #   binder.c / binder_alloc.c / cpufreq_schedutil.c / fair.c / rt.c / walt.c
+        # 这里用空实现桩替代，保住编译与基本调度行为。
+        mkdir -p drivers/oneplus/coretech/uxcore
+
+        cat > drivers/oneplus/Kconfig <<'EOF'
+        # OnePlus 私有驱动未在 OSS 发布，此处为空桩
+        EOF
+
+        cat > drivers/oneplus/Makefile <<'EOF'
+        # OnePlus 私有驱动未在 OSS 发布，此处为空桩
+        obj-y += stub.o
+        EOF
+
+        cat > drivers/oneplus/stub.c <<'EOF'
+        #include <linux/types.h>
+
+        /* walt.c 以 likely(opc_boost_tl) && *opc_boost_tl 形式使用，
+         * 短路求值保证 NULL 指针不会被解引用。 */
+        unsigned int *opc_boost_tl = NULL;
+        EOF
+
+        cat > drivers/oneplus/coretech/uxcore/opchain_helper.h <<'EOF'
+        #ifndef _LINUX_OPCHAIN_HELPER_H
+        #define _LINUX_OPCHAIN_HELPER_H
+
+        /*
+         * drivers/oneplus 未在 OnePlus OSS 发布，这里是空实现桩。
+         * 签名取自同代 4.19 树的同名头文件，保证调用点类型匹配。
+         *
+         * 注意 opc_select_path 必须返回负数：fair.c 里
+         *   if (fbt_env.op_path >= 0) prev_cpu = fbt_env.op_path;
+         * 返回 0 会把任务钉在 CPU 0，返回 -1 表示"不覆盖"。
+         */
+        #include <linux/types.h>
+        #include <linux/sched.h>
+
+        #define UT_FORE 0
+
+        static inline bool is_opc_task(struct task_struct *t, int type)
+        {
+        	return false;
+        }
+
+        static inline void opc_binder_pass(size_t data_size, uint32_t *data, int send)
+        {
+        }
+
+        static inline void opc_task_switch(bool enqueue, int cpu,
+        				   struct task_struct *p, u64 clock)
+        {
+        }
+
+        static inline int opc_get_claim_on_cpu(int cpu)
+        {
+        	return 0;
+        }
+
+        static inline unsigned int opc_get_claims(void)
+        {
+        	return 0;
+        }
+
+        static inline int opc_select_path(struct task_struct *cur,
+        				  struct task_struct *t, int prev_cpu)
+        {
+        	return -1;
+        }
+
+        static inline unsigned long opc_cpu_util(unsigned long util, int cpu,
+        					 struct task_struct *t, int op_path)
+        {
+        	return util;
+        }
+
+        static inline bool opc_fps_check(int lvl)
+        {
+        	return false;
+        }
+
+        static inline void opc_add_to_chain(struct task_struct *t)
+        {
+        }
+
+        static inline bool opc_check_uxtop_cpu(int uxtop, int cpu)
+        {
+        	return true;
+        }
+
+        static inline bool opc_utask_slave(struct task_struct *t)
+        {
+        	return false;
+        }
+
+        #define UTASK_SLAVE(t) 0
+
+        extern unsigned int *opc_boost_tl;
+
+        #endif /* _LINUX_OPCHAIN_HELPER_H */
+        EOF
+
+        echo "--- 桩文件清单 ---"
+        find drivers/oneplus -type f | sort
+        echo "--- 校验关键签名 ---"
+        grep -n "opc_select_path\|opc_boost_tl\|UT_FORE" drivers/oneplus/coretech/uxcore/opchain_helper.h
 
     - name: Verify source tree integrity
       run: |
@@ -77,64 +169,42 @@ jobs:
           kernel/cgroup.c \
           arch/arm64/boot/dts/qcom/enchilada.dtsi \
           arch/arm64/boot/dts/qcom/sdm845_enchilada_soc.dtsi \
-          scripts/config
+          scripts/config \
+          drivers/oneplus/coretech/uxcore/opchain_helper.h
         do
           [ -f "$f" ] && echo "OK      $f" || echo "MISSING $f"
         done
 
-        echo "--- 补丁 1 目标 (xt_qtaguid) ---"
-        grep -n "static int iface_stat_fmt_proc_show" net/netfilter/xt_qtaguid.c || echo "NOT FOUND"
-        echo "--- 补丁 2 目标 (cgroup_add_file) ---"
+        echo "--- 引用 opchain_helper 的文件 ---"
+        grep -rln "opchain_helper.h" drivers kernel 2>/dev/null | head
+
+        echo "--- cgroup_add_file ---"
         grep -n "static int cgroup_add_file" kernel/cgroup.c || echo "NOT FOUND"
         echo "--- kernfs_create_link 可用性 ---"
         grep -n "kernfs_create_link" include/linux/kernfs.h | head -2 || echo "NOT FOUND"
+        echo "--- xt_qtaguid 目标 ---"
+        grep -n "static int iface_stat_fmt_proc_show" net/netfilter/xt_qtaguid.c || echo "NOT FOUND"
 
-    - name: Fetch toolchain
+    - name: Fetch toolchain (GCC 4.9)
       run: |
+        # 4.9 内核的官方工具链是 aarch64-linux-android-4.9。
+        # 该树不支持 LLVM=1（Makefile 无 LLVM 分支），所以不用 clang。
         git clone --depth=1 -b lineage-19.1 \
           https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 \
           ndk-gcc
-        if [ "${{ github.event.inputs.toolchain }}" = "clang" ]; then
-          git clone --depth=1 -b lineage-20.0 \
-            https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b \
-            ndk-clang
-          echo "$(pwd)/ndk-clang/bin" >> $GITHUB_PATH
-        fi
         echo "$(pwd)/ndk-gcc/bin" >> $GITHUB_PATH
-
-    - name: Create drivers/oneplus stub
-      run: |
-        cd kernel-op6
-        # OnePlus OSS 发布缺失 drivers/oneplus/ 整个目录，但
-        # drivers/Kconfig:215 和 drivers/Makefile:184 都引用它，
-        # 不补会导致 make defconfig 直接失败。
-        # 目录内原有一加私有符号（指纹 / exFAT / 调度），
-        # Droidspaces 不需要，用空桩文件让 Kconfig 解析通过，
-        # 这些符号会被 olddefconfig 自动丢弃。
-        if [ ! -d drivers/oneplus ]; then
-          mkdir -p drivers/oneplus
-          printf '# OnePlus 私有驱动未在 OSS 发布，此处为空桩\n' > drivers/oneplus/Kconfig
-          printf '# OnePlus 私有驱动未在 OSS 发布，此处为空桩\n' > drivers/oneplus/Makefile
-          echo "已创建 drivers/oneplus 空桩（Kconfig + Makefile）"
-        else
-          echo "drivers/oneplus 已存在，跳过"
-          ls drivers/oneplus/ | head
-        fi
 
     - name: Generate defconfig
       run: |
         cd kernel-op6
-        if [ "${{ github.event.inputs.toolchain }}" = "clang" ]; then
-          make ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-android- sdm845-perf_defconfig
-        else
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- sdm845-perf_defconfig
-        fi
+        make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- sdm845-perf_defconfig
 
-        echo "--- 基线：命名空间状态 ---"
+        echo "--- 基线：命名空间状态（预期 PID/IPC/UTS 关闭）---"
         for k in NAMESPACES PID_NS IPC_NS UTS_NS USER_NS SYSVIPC POSIX_MQUEUE DEVTMPFS; do
           grep -E "^(# )?CONFIG_${k}[= ]" .config || echo "ABSENT CONFIG_${k}"
         done
+        echo "--- 基线 LOCALVERSION ---"
+        grep CONFIG_LOCALVERSION .config
 
     - name: Apply Droidspaces config
       run: |
@@ -251,17 +321,20 @@ jobs:
         scripts/config --disable ANDROID_PARANOID_NETWORK
 
         # ── 必须关闭：模块签名 ──
-        # 原厂 defconfig 是 CONFIG_MODULE_SIG_FORCE=y，强制校验模块签名。
-        # 我们用自签密钥编译，一加签名的 vendor 模块（WiFi/相机等）会被拒绝加载。
-        # 关掉后 vendor 模块可正常加载，同时也不再需要编译 scripts/sign-file
-        # （该文件在 OpenSSL 3.0 下有兼容问题）。
+        # 原厂是 CONFIG_MODULE_SIG_FORCE=y。自签密钥会让一加签名的
+        # vendor 模块（WiFi/音频等 16 个）被拒绝加载。
         scripts/config --disable MODULE_SIG
         scripts/config --disable MODULE_SIG_FORCE
         scripts/config --disable MODULE_SIG_ALL
-        scripts/config --disable MODULE_SIG_SHA512
 
-        # ── 缩小产物（4.9 无 CC_WERROR）──
+        # ── 缩小产物 ──
         scripts/config --disable DEBUG_INFO
+
+        # ── 关键：vermagic 必须与手机 vendor 模块完全一致 ──
+        # 手机 16 个 vendor 模块的 vermagic 是 4.9.179-perf+，
+        # 而 defconfig 默认只有 -perf，差一个 + 就会全部拒绝加载。
+        scripts/config --set-str LOCALVERSION "-perf+"
+        scripts/config --disable LOCALVERSION_AUTO
 
         # ── 可选：CPU 与进程数限制 ──
         if [ "${{ github.event.inputs.enable_limits }}" = "On" ]; then
@@ -272,22 +345,9 @@ jobs:
     - name: Resolve final config
       run: |
         cd kernel-op6
+        make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- olddefconfig
 
-        # KALLSYMS_BASE_RELATIVE 在 arm64 上是 Kconfig 默认 y，
-        # 只改 .config 会被 olddefconfig 还原，必须同时改 Kconfig 默认值
-        if grep -q '^config KALLSYMS_BASE_RELATIVE$' init/Kconfig; then
-          sed -i '/^config KALLSYMS_BASE_RELATIVE$/,/^[a-z]/s/default.*/default n/' init/Kconfig
-          echo "已改 init/Kconfig 中 KALLSYMS_BASE_RELATIVE 默认值为 n"
-        fi
-
-        if [ "${{ github.event.inputs.toolchain }}" = "clang" ]; then
-          make ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-android- olddefconfig
-        else
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- olddefconfig
-        fi
-
-        echo "=== 最终命名空间状态（必须全部 =y）==="
+        echo "=== 命名空间状态（必须全部 =y）==="
         fail=0
         for k in NAMESPACES PID_NS IPC_NS UTS_NS USER_NS SYSVIPC POSIX_MQUEUE DEVTMPFS; do
           line=$(grep -E "^(# )?CONFIG_${k}[= ]" .config || echo "ABSENT CONFIG_${k}")
@@ -299,63 +359,75 @@ jobs:
           exit 1
         fi
 
+        echo "=== vermagic 关键项 ==="
+        grep -E "^CONFIG_LOCALVERSION" .config
+        grep -E "LOCALVERSION_AUTO" .config
+        echo "预期 UTS_RELEASE 为 4.9.179-perf+"
+
         echo "=== 必须为关闭的项 ==="
-        grep -E "ANDROID_PARANOID_NETWORK|DEBUG_INFO" .config
+        grep -E "ANDROID_PARANOID_NETWORK|DEBUG_INFO|MODULE_SIG" .config
 
-        echo "=== cmdline（注意 cgroup_disable）==="
+        echo "=== cmdline ==="
         grep CONFIG_CMDLINE .config || echo "(无 CONFIG_CMDLINE)"
-
-        echo "=== LOCALVERSION（应与手机一致）==="
-        grep CONFIG_LOCALVERSION .config
 
     - name: Apply Droidspaces patches
       run: |
         cd kernel-op6
 
         # ── 补丁 1：xt_qtaguid 内核崩溃修复（非致命）──
-        # 4.9 的注释格式与原补丁不同，改用精确字符串替换
         python3 - <<'PYEOF'
-        import sys
+        import sys, os
         p = 'net/netfilter/xt_qtaguid.c'
+        if not os.path.exists(p):
+            print('PATCH01 SKIP: 文件不存在')
+            sys.exit(0)
         s = open(p, encoding='utf-8', errors='replace').read()
 
         old_decl = '\tstruct rtnl_link_stats64 dev_stats, *stats;\n'
         new_decl = '\tstruct rtnl_link_stats64 *stats;\n'
-
-        old_block = (
-            '\tif (iface_entry->active) {\n'
-            '\t\tstats = dev_get_stats(iface_entry->net_dev,\n'
-            '\t\t\t\t      &dev_stats);\n'
-            '\t} else {\n'
-            '\t\tstats = &no_dev_stats;\n'
-            '\t}\n'
-        )
-        new_block = '\tstats = &no_dev_stats;\n\n'
-
         if old_decl not in s:
             print('PATCH01 SKIP: 未找到 dev_stats 声明')
             sys.exit(0)
-        if old_block not in s:
-            print('PATCH01 SKIP: 未找到 active 分支')
+
+        applied = False
+        for indent in ('\t\t\t\t      ', '\t\t\t\t\t', '\t\t\t\t    '):
+            old_block = (
+                '\tif (iface_entry->active) {\n'
+                '\t\tstats = dev_get_stats(iface_entry->net_dev,\n'
+                + indent + '&dev_stats);\n'
+                '\t} else {\n'
+                '\t\tstats = &no_dev_stats;\n'
+                '\t}\n'
+            )
+            if old_block in s:
+                s = s.replace(old_decl, new_decl, 1)
+                s = s.replace(old_block, '\tstats = &no_dev_stats;\n\n', 1)
+                applied = True
+                break
+
+        if not applied:
+            print('PATCH01 SKIP: 未匹配到 active 分支')
             sys.exit(0)
 
-        s = s.replace(old_decl, new_decl, 1)
-        s = s.replace(old_block, new_block, 1)
         open(p, 'w', encoding='utf-8').write(s)
         print('PATCH01 APPLIED')
         PYEOF
 
         # ── 补丁 2：恢复 cgroup 文件前缀处理（关键）──
         python3 - <<'PYEOF'
-        import re, sys
-        p = 'kernel/cgroup.c'
-        s = open(p, encoding='utf-8', errors='replace').read()
+        import re, sys, os
+        cands = ['kernel/cgroup.c', 'kernel/cgroup/cgroup.c']
+        p = next((c for c in cands if os.path.exists(c)), None)
+        if not p:
+            print('PATCH02 FAIL: 找不到 cgroup 源文件')
+            sys.exit(1)
+        print('PATCH02 目标文件:', p)
 
+        s = open(p, encoding='utf-8', errors='replace').read()
         if 'kernfs_create_link(cgrp->kn, name, kn)' in s:
             print('PATCH02 SKIP: 已存在')
             sys.exit(0)
 
-        # 定位 cgroup_add_file 中的 spin_unlock_irq + 闭合括号 + return 0
         m = re.search(
             r'(static int cgroup_add_file\([^)]*\).*?'
             r'spin_unlock_irq\(&cgroup_file_kn_lock\);\s*\n\s*\}\s*\n)'
@@ -380,40 +452,114 @@ jobs:
         PYEOF
 
         echo "--- 校验补丁结果 ---"
-        grep -n "kernfs_create_link(cgrp->kn" kernel/cgroup.c || echo "补丁 2 未生效"
-        grep -c "dev_get_stats(iface_entry->net_dev" net/netfilter/xt_qtaguid.c || true
+        grep -n "kernfs_create_link(cgrp->kn" kernel/cgroup.c || echo "警告: 补丁 2 未生效"
+
+    - name: Fix local header include paths
+      run: |
+        cd kernel-op6
+        # 高通代码大量用 <xxx.h> 引用非标准路径下的头文件，
+        # 并依赖 define_trace.h 的 ./trace.h 相对路径。
+        # 只处理"裸名"include（不含 /），索引排除 include/，
+        # 且只在唯一命中时才加，避免污染标准头路径或选错头文件。
+        python3 - <<'PYEOF'
+        import os, re, collections
+
+        ROOTS = ['drivers', 'techpack', 'net', 'sound']
+        inc_re = re.compile(r'^\s*#\s*include\s*<([^>]+)>', re.M)
+
+        index = collections.defaultdict(set)
+        for root in ROOTS:
+            if not os.path.isdir(root):
+                continue
+            for dp, dn, fn in os.walk(root):
+                for f in fn:
+                    if f.endswith('.h'):
+                        index[f].add(dp)
+        print('索引头文件 %d 个名字（已排除 include/）' % len(index))
+
+        touched = 0
+        for root in ROOTS:
+            if not os.path.isdir(root):
+                continue
+            for dp, dn, fn in os.walk(root):
+                if 'Makefile' not in fn:
+                    continue
+                mk = os.path.join(dp, 'Makefile')
+                local = {f for f in fn if f.endswith('.h')}
+                need = set()
+
+                # trace 文件需要自身目录（define_trace.h 用 ./trace.h）
+                if any('trace' in f for f in fn):
+                    need.add('$(src)')
+
+                for f in fn:
+                    if not f.endswith(('.c', '.h')):
+                        continue
+                    try:
+                        txt = open(os.path.join(dp, f),
+                                   encoding='utf-8', errors='replace').read()
+                    except OSError:
+                        continue
+                    for inc in inc_re.findall(txt):
+                        # 跳过带 / 的路径式 include：它们本就能通过标准 -I 解析
+                        if '/' in inc:
+                            continue
+                        if inc in local:
+                            need.add('$(src)')
+                            continue
+                        cands = index.get(inc)
+                        # 只在唯一命中时才加，避免选错头文件
+                        if not cands or len(cands) != 1:
+                            continue
+                        c = next(iter(cands))
+                        rel = os.path.relpath(c, dp).replace(os.sep, '/')
+                        need.add('$(src)/' + rel)
+
+                if not need:
+                    continue
+                try:
+                    cur = open(mk, encoding='utf-8', errors='replace').read()
+                except OSError:
+                    continue
+                todo = [n for n in sorted(need) if ('-I' + n) not in cur]
+                if not todo:
+                    continue
+                with open(mk, 'a', encoding='utf-8') as fh:
+                    fh.write('\n')
+                    for n in todo:
+                        fh.write('ccflags-y += -I%s\n' % n)
+                touched += 1
+
+        print('已修正 %d 个目录的 include 路径' % touched)
+        PYEOF
 
     - name: Build kernel
       run: |
         cd kernel-op6
         export KBUILD_BUILD_USER="droidspaces"
         export KBUILD_BUILD_HOST="op6-build"
+        export PATH="$GITHUB_WORKSPACE/ndk-gcc/bin:$PATH"
 
-        if [ "${{ github.event.inputs.toolchain }}" = "clang" ]; then
-          export PATH="$GITHUB_WORKSPACE/ndk-clang/bin:$GITHUB_WORKSPACE/ndk-gcc/bin:$PATH"
-          make ARCH=arm64 \
-            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-android- \
-            LLVM_IAS=1 \
-            KCFLAGS="-Wno-error=unknown-warning-option -Wno-format \
-                     -Wno-return-type -Wno-implicit-int \
-                     -Wno-unused-but-set-variable -Wno-unused-variable \
-                     -U__FORTIFY_SOURCE" \
-            -j$(nproc) 2>&1 | tee build.log
-        else
-          export PATH="$GITHUB_WORKSPACE/ndk-gcc/bin:$PATH"
-          # CC 必须显式指定以绕过 scripts/gcc-wrapper.py：
-          # 该包装器是 Python 2 语法（print >> sys.stderr），
-          # 在 Ubuntu 22.04 的 Python 3 下会 TypeError 而中断编译。
-          # 它本身只是个"警告门禁"，绕过不影响产物。
-          #
-          # HOSTCFLAGS 必须带 -fcommon：GCC 10+ 默认 -fno-common，
-          # 会导致 scripts/dtc 的 yylloc 重复定义而链接失败。
-          make ARCH=arm64 \
-            CROSS_COMPILE=aarch64-linux-android- \
-            CC=aarch64-linux-android-gcc \
-            HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
-            -j$(nproc) 2>&1 | tee build.log
+        # CC 必须显式指定以绕过 scripts/gcc-wrapper.py：
+        # 它是 Python 2 语法（print >> sys.stderr），
+        # 在 Ubuntu 22.04 的 Python 3 下会 TypeError 中断编译。
+        #
+        # 不覆盖 HOSTCFLAGS：4.9 Makefile 里它是 := 赋值（覆盖式而非追加），
+        # 覆盖会丢掉 -std=gnu89 等默认值。GCC 4.9 也不需要 -fcommon。
+        make ARCH=arm64 \
+          CROSS_COMPILE=aarch64-linux-android- \
+          CC=aarch64-linux-android-gcc \
+          -j$(nproc) 2>&1 | tee build.log
+
+        echo "--- vermagic 校验 ---"
+        if [ -f include/config/kernel.release ]; then
+          REL=$(cat include/config/kernel.release)
+          echo "UTS_RELEASE = $REL"
+          if [ "$REL" != "4.9.179-perf+" ]; then
+            echo "::warning::vermagic 与手机 vendor 模块(4.9.179-perf+)不一致，模块将拒绝加载"
+          else
+            echo "OK: vermagic 与手机 vendor 模块一致"
+          fi
         fi
 
         echo "--- 产物检查 ---"
@@ -454,7 +600,9 @@ jobs:
         ls -la anykernel/Image*
 
         cd anykernel
-        zip -r9 ../AnyKernel3-op6-4.9-droidspaces.zip . -x ".git/*" "*.zip"
+        zip -r9 ../AnyKernel3-op6-droidspaces.zip . -x ".git/*" "*.zip"
+        echo "--- zip 实际位置 ---"
+        ls -la ../AnyKernel3-op6-droidspaces.zip
 
     - name: Upload artifacts
       if: always()
@@ -466,7 +614,8 @@ jobs:
           kernel-op6/arch/arm64/boot/Image.gz
           kernel-op6/arch/arm64/boot/Image
           kernel-op6/.config
-          AnyKernel3-op6-4.9-droidspaces.zip
+          kernel-op6/include/config/kernel.release
+          kernel-op6/AnyKernel3-op6-droidspaces.zip
         if-no-files-found: warn
 
     - name: Upload build log
