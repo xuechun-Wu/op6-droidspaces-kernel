@@ -44,7 +44,7 @@ jobs:
         sudo apt-get install -y \
           bc build-essential libncurses5-dev libssl-dev \
           xz-utils git bison flex libelf-dev python3 ccache \
-          device-tree-compiler zip
+          device-tree-compiler zip unzip
 
     - name: Clone kernel source (LineageOS lineage-17.1)
       run: |
@@ -330,69 +330,47 @@ jobs:
         print('PATCH01 APPLIED')
         PYEOF
 
-        # ── 补丁 2：恢复 cgroup 文件前缀处理（关键）──
-        # Droidspaces 需要 cgroup v1 的 "子系统.文件名" 别名路径，
-        # 缺失时容器内读写 cgroup 文件会 ENOENT。
-        python3 - <<'PYEOF'
-        import re, sys, os
-        cands = ['kernel/cgroup.c', 'kernel/cgroup/cgroup.c']
-        p = next((c for c in cands if os.path.exists(c)), None)
-        if not p:
-            print('PATCH02 FAIL: 找不到 cgroup 源文件')
-            sys.exit(1)
-        print('PATCH02 目标文件:', p)
-
-        s = open(p, encoding='utf-8', errors='replace').read()
-        if 'kernfs_create_link(cgrp->kn, name, kn)' in s:
-            print('PATCH02 SKIP: 已存在')
-            sys.exit(0)
-
-        m = re.search(
-            r'(static int cgroup_add_file\([^)]*\).*?'
-            r'spin_unlock_irq\(&cgroup_file_kn_lock\);\s*\n\s*\}\s*\n)'
-            r'(\s*return 0;\s*\n\s*\})',
-            s, re.S)
-        if not m:
-            print('PATCH02 FAIL: 未找到插入点')
-            sys.exit(1)
-
-        ins = (
-            '\n'
-            '\tif (cft->ss && (cgrp->root->flags & CGRP_ROOT_NOPREFIX) '
-            '&& !(cft->flags & CFTYPE_NO_PREFIX)) {\n'
-            '\t\tsnprintf(name, CGROUP_FILE_NAME_MAX, "%s.%s", '
-            'cft->ss->name, cft->name);\n'
-            '\t\tkernfs_create_link(cgrp->kn, name, kn);\n'
-            '\t}\n'
-        )
-        s = s[:m.end(1)] + ins + s[m.end(1):]
-        open(p, 'w', encoding='utf-8').write(s)
-        print('PATCH02 APPLIED')
-        PYEOF
-
-        echo "--- 校验补丁 2 ---"
-        # 注意：不能用 grep -r，-r 会输出 "file:行:内容" 而 -rn 与单文件
-        # 参数下行为不一致；这里只需要判断文件里是否存在该字符串。
-        if grep -q "kernfs_create_link(cgrp->kn" kernel/cgroup.c 2>/dev/null; then
-          grep -n "kernfs_create_link(cgrp->kn" kernel/cgroup.c
-          echo "OK: 补丁 2 已生效"
+        # ── 补丁 2：cgroup 的 "子系统.文件名" 别名（本树已自带，只做校验）──
+        # 原先在这里往 cgroup_add_file() 里插一段 kernfs_create_link 建别名。
+        # 读完代码后确认：lineage-17.1 的 kernel/cgroup.c 已经有
+        #   static char *cgroup_file_name(cgrp, cft, buf)
+        #   {
+        #       if (cft->ss && !(cft->flags & CFTYPE_NO_PREFIX) &&
+        #           !(cgrp->root->flags & CGRP_ROOT_NOPREFIX))
+        #               snprintf(buf, CGROUP_FILE_NAME_MAX, "%s.%s",
+        #                        cgroup_on_dfl(cgrp) ? ss->name : ss->legacy_name,
+        #                        cft->name);
+        #   }
+        # 也就是说 cgroup v1 下文件本身就叫 cpu.cfs_quota_us，
+        # 容器看到的 "子系统.文件名" 是文件而非别名，Droidspaces 的需求已满足。
+        # 再插一段同名 kernfs_create_link 只会在 kernfs 里产生同名节点，
+        # 属于重复造轮子且平添编译失败风险，故删除。
+        echo "--- 校验 cgroup v1 子系统前缀命名 ---"
+        if grep -q "legacy_name" kernel/cgroup.c \
+           && grep -q "cgroup_file_name" kernel/cgroup.c; then
+          grep -n "legacy_name" kernel/cgroup.c | head -3
+          echo "OK: cgroup_file_name() 已按 v1 子系统名生成前缀，无需补丁"
         else
-          echo "::error::补丁 2 未生效"
+          echo "::error::kernel/cgroup.c 的命名逻辑与预期不符，需人工确认"
           exit 1
         fi
 
     - name: Resolve extra include paths
       run: |
         cd kernel-op6
-        # 这棵树有大量 .c 用尖括号包含非标准路径里的头文件：
-        #   drivers/bluetooth/btfm_slim.c:26  #include <btfm_slim.h>     (同目录)
-        #   techpack/audio/asoc/sdm845.c:32   #include <device_event.h>  (同目录)
-        # 尖括号不搜索"当前文件所在目录"，只能靠 -I 显式给出。
-        # LineageOS/原厂的构建脚本会补这些路径，裸 make 不会。
+        # 这棵树有大量 .c 用尖括号包含**同目录**的头文件：
+        #   drivers/bluetooth/btfm_slim.c:26  #include <btfm_slim.h>
+        #   techpack/audio/asoc/sdm845.c:32   #include <device_event.h>
+        # 尖括号不搜索"当前文件所在目录"，只能靠命令行显式给出。
         #
-        # 用脚本扫描全树 #include，只把"目标头文件在树里、但目录不属于
-        # 标准搜索路径(include/、arch/*/include/、*/include/)"的目录收进来，
-        # 避免无差别加几十个 -I 造成同名头文件互相遮蔽。
+        # 为什么这里用 -idirafter 而不是 -I（第 16 轮的血的教训）：
+        #   -I 会插到搜索链前面，把模块自己 Makefile 里 ccflags-y 的 -I 顶掉。
+        #   第 16 轮本脚本给 drivers/media/platform/msm/camera_v2/common 生成
+        #   了 -I，而该目录躺着一份旧版 cam_smmu_api.h（没有
+        #   enum cam_smmu_region_id），于是 camera_oneplus 的代码全部命中旧头：
+        #     cam_mem_mgr_api.h:51: error: field 'region' has incomplete type
+        #   -idirafter 的目录永远排在所有 -I / -isystem 之后，只能兜底补位，
+        #   不可能遮蔽任何已有路径，语义上正是我们要的。
         python3 "$GITHUB_WORKSPACE/.github/scripts/gen_inc.py" . \
           > /tmp/inc_relative.txt 2> /tmp/inc_diag.txt || {
             echo "::error::头文件索引脚本执行失败"
@@ -403,46 +381,59 @@ jobs:
         echo "--- 索引结果 ---"
         cat /tmp/inc_diag.txt
 
-        # 转成绝对路径，避免子目录递归调用 make 时相对路径失效
+        # 转成绝对路径：Kbuild 递归进子目录编译时工作目录会变，
+        # 相对路径会被解析成子目录而不是源码根。
         ABS=""
+        n=0
         for d in $(cat /tmp/inc_relative.txt); do
-          ABS="$ABS -I$PWD/${d#-I}"
+          ABS="$ABS -idirafter $PWD/$d"
+          n=$((n + 1))
         done
 
-        n=$(echo "$ABS" | wc -w)
-        echo "--- 生成的 -I 数量: $n ---"
+        # ── 兜底 2：camera_oneplus 模块自己 Makefile 里出现过的 -I 路径 ──
+        # camera_oneplus 的 13 个子模块里只有 9 个在自己的 Makefile 写了
+        #   ccflags-y += -Idrivers/media/platform/msm/camera_oneplus/cam_smmu
+        # 剩下的 cam_cpas / cam_sensor_module / cam_sync 没写。
+        # 而 cam_req_mgr/cam_mem_mgr_api.h 内部还有
+        #   #include "cam_smmu_api.h"
+        # 同目录没有这个头，于是落到搜索路径上——之前被 -I 顶到旧树上，
+        # 剔掉死树之后这些模块会直接报 "No such file or directory"。
+        #
+        # 所以把整棵 camera_oneplus 的 Makefile 里出现过的 -I 路径再兜底一遍。
+        # 这些都是 -idirafter：模块自己的 -I 依然优先，兜底只补缺口，
+        # 不可能遮蔽任何路径，加到多少都不会反噬。
+        cam_n=0
+        while IFS= read -r p; do
+          [ -n "$p" ] || continue
+          [ -d "$PWD/$p" ] || continue
+          ABS="$ABS -idirafter $PWD/$p"
+          n=$((n + 1))
+          cam_n=$((cam_n + 1))
+        done < <(grep -rhoE -- '-I[[:space:]]?(drivers|techpack)/[A-Za-z0-9_./+-]+' \
+                   --include='Makefile' --include='Kbuild' \
+                   drivers/media/platform/msm/camera_oneplus 2>/dev/null \
+                 | sed -E 's/^-I[[:space:]]*//' | sort -u)
+        echo "已追加 camera_oneplus 模块自带路径 $cam_n 个（-idirafter 兜底）"
+
+        echo "--- 生成的兜底搜索目录: $n 个 ---"
         if [ "$n" -eq 0 ]; then
-          echo "::error::未生成任何 -I，规则可能失效"
+          echo "::error::未生成任何搜索目录，规则可能失效"
           exit 1
         fi
         # 规则是「尖括号包含的目标头文件就在同目录」，天然精确：
-        # 全树此类目录通常只有几十个。上限设 300 只防脚本失控，
+        # 全树此类目录通常只有几十个。上限设 400 只防脚本失控，
         # 不作为正确性判断依据（真正以能否编译通过为准）。
-        if [ "$n" -gt 300 ]; then
-          echo "::warning::-I 数量偏多($n)，可能影响编译，但不中止"
+        if [ "$n" -gt 400 ]; then
+          echo "::warning::兜底目录偏多($n)，可能影响编译，但不中止"
         fi
 
-        # 必须额外加内核源码根目录到 -I：
-        # 部分 trace 头文件写了
-        #     #define TRACE_INCLUDE_PATH .
-        #     #define TRACE_INCLUDE_FILE mdss_pll_trace
-        # 于是 include/trace/define_trace.h 会展开成
-        #     #include "./mdss_pll_trace.h"
-        # 这个 "." 相对编译期工作目录（即源码根）解析，
-        # 没有 -I 指向源码根就会报 "fatal error: ./mdss_pll_trace.h"。
-        #
-        # 注意两点，否则 -I 不会生效：
-        # ① 必须用绝对路径。Kbuild 递归进子目录编译时工作目录会变，
-        #    相对路径 "." 会被解析成子目录而非源码根。
-        # ② 不能用 $PWD，用它拿到的可能是软链或非预期目录；
-        #    这里直接用 $GITHUB_WORKSPACE/kernel-op6 这个确定值。
-        SRCROOT="$GITHUB_WORKSPACE/kernel-op6"
-        [ -d "$SRCROOT" ] || { echo "::error::源码根不存在: $SRCROOT"; exit 1; }
-        ABS="-I$SRCROOT $ABS"
-        n=$((n + 1))
-        echo "已追加 -I$SRCROOT，合计 $n 个"
+        # 不应再加「源码根」到搜索路径：
+        # 之前加过 -I$SRCROOT 想解决 TRACE_INCLUDE_PATH . 的问题，实测无效——
+        # 宏展开出的是 "./mdss_pll_trace.h"，这个 "." 相对**编译期工作目录**
+        # 解析，加 -I 源码根只会把它拼成 <源码根>/./x.h，仍然是错的文件。
+        # 真正的解法是下面逐文件改写宏，所以这里不再加源码根。
 
-        # 双保险：把 TRACE_INCLUDE_PATH . 改写成该头文件**自己所在目录**
+        # 把 TRACE_INCLUDE_PATH . 改写成该头文件**自己所在目录**
         # 的绝对路径。
         #
         # 原理：include/trace/define_trace.h 会把它展开成
@@ -491,20 +482,28 @@ jobs:
         # ③ HOSTCFLAGS 带 -fcommon：影响的是宿主编译器 gcc-11，
         #    gcc 10+ 默认 -fno-common 会让 scripts/dtc 的 yylloc 重复定义。
         #    4.9 的 HOSTCFLAGS 是 := 赋值，必须连默认值一起带上。
-        # ④ KCFLAGS 传入上一步生成的头文件搜索路径。KCFLAGS 会被追加进
+        # ④ KCFLAGS 传入上一步生成的头文件兜底搜索路径。KCFLAGS 会被追加进
         #    KBUILD_CFLAGS，只影响目标代码编译，不影响宿主工具。
         touch .scmversion
 
         INC=$(cat /tmp/inc_abs.txt)
-        echo "KCFLAGS 追加的 -I 数量: $(echo $INC | wc -w)"
+        echo "KCFLAGS 追加的搜索目录: $(echo $INC | tr ' ' '\n' | grep -c -- '-idirafter' || true) 个"
 
+        # 必须显式指定目标 Image.gz-dtb，不能裸 make：
+        #   arch/arm64/Makefile 里 KBUILD_IMAGE 由
+        #   CONFIG_BUILD_ARM64_KERNEL_COMPRESSION_GZIP 决定，默认目标是
+        #   $(KBUILD_IMAGE)-dtb。defconfig 没写这个 choice，靠 olddefconfig
+        #   取默认值，一旦落到 UNCOMPRESSED 分支，裸 make 只会产出
+        #   Image-dtb（未压缩），而一加 6 的 boot.img 要的是 Image.gz-dtb。
+        #   直接点名目标，与 choice 无关，也顺带少编一个 12MB 的 Image-dtb。
         make ARCH=arm64 \
           CROSS_COMPILE=aarch64-linux-android- \
           CROSS_COMPILE_ARM32=arm-linux-androideabi- \
           CC=aarch64-linux-android-gcc \
           HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
           KCFLAGS="$INC" \
-          -j$(nproc) 2>&1 | tee build.log
+          -j$(nproc) \
+          Image.gz-dtb 2>&1 | tee build.log
 
         echo "--- vermagic 校验 ---"
         if [ -f include/config/kernel.release ]; then
@@ -544,33 +543,49 @@ jobs:
       run: |
         cd kernel-op6
         git clone --depth=1 https://github.com/osm0sis/AnyKernel3 anykernel
-
-        cat > anykernel/anykernel.sh <<'AKSH'
-        ### AnyKernel properties
-        kernel.string=Droidspaces Kernel for OnePlus 6 (enchilada) 4.9.179-perf+
-        do.devicecheck=0
-        do.modules=0
-        do.cleanup=1
-        do.cleanuponabort=0
-        device.name1=OnePlus6
-        device.name2=enchilada
-        device.name3=ONEPLUS A6000
-        device.name4=oneplus6
-        supported.versions=
-        supported.patchlevels=
-
-        ## boot partition only -- dtbo 保持原厂不动
-        block=/dev/block/bootdevice/by-name/boot;
-
-        do.systemless=0
-        AKSH
-
         cp arch/arm64/boot/Image.gz-dtb anykernel/
-        ls -la anykernel/Image*
 
         cd anykernel
+        # 用官方模板，只 sed 改属性值，绝不自己重写这个脚本。
+        # 原因：AnyKernel3 的 update-binary 会先 source anykernel.sh，再调用
+        # properties() 取元数据、用 BLOCK / IS_SLOT_DEVICE 定位分区、
+        # 最后 source tools/ak3-core.sh 里的 dump_boot/write_boot。
+        # 之前自己拼的那份是 AnyKernel2 语法（顶层 block= / do.xxx=），
+        # AK3 里既没有 properties() 也没有 block 变量，刷机必然失败；
+        # 而且 kernel.string 里带 "(enchilada)" 这种括号，在 shell 里
+        # 直接是 syntax error —— 这个 zip 就算编出来也是坏的。
+        sed -i \
+          -e 's|^kernel.string=.*|kernel.string=Droidspaces Kernel for OnePlus 6 4.9.179-perf+|' \
+          -e 's|^do.devicecheck=.*|do.devicecheck=0|' \
+          -e 's|^do.modules=.*|do.modules=0|' \
+          -e 's|^do.systemless=.*|do.systemless=0|' \
+          -e 's|^supported.versions=.*|supported.versions=|' \
+          -e 's|^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' \
+          -e 's|^IS_SLOT_DEVICE=.*|IS_SLOT_DEVICE=0;|' \
+          anykernel.sh
+
+        echo "--- anykernel.sh 关键行 ---"
+        grep -nE '^(kernel\.string|do\.(devicecheck|modules|systemless|cleanup)|BLOCK|IS_SLOT_DEVICE|RAMDISK_COMPRESSION)' anykernel.sh || true
+
+        # 结构自检：少了 properties() 或 write_boot，刷机脚本就是废的
+        grep -q 'properties() {' anykernel.sh \
+          || { echo "::error::anykernel.sh 缺少 properties()，模板已变更"; exit 1; }
+        grep -qE '^[[:space:]]*write_boot;' anykernel.sh \
+          || { echo "::error::anykernel.sh 缺少 write_boot;，模板已变更"; exit 1; }
+        grep -q 'ak3-core.sh' anykernel.sh \
+          || { echo "::error::anykernel.sh 未引入 ak3-core.sh"; exit 1; }
+        grep -q 'BLOCK=/dev/block/bootdevice/by-name/boot;' anykernel.sh \
+          || { echo "::error::BLOCK 未被改写，刷错分区风险"; exit 1; }
+
+        ls -la Image.gz-dtb
         zip -r9 ../AnyKernel3-op6-droidspaces-4.9.179.zip . -x ".git/*" "*.zip"
-        ls -la ../AnyKernel3-op6-droidspaces-4.9.179.zip
+        cd ..
+        ls -la AnyKernel3-op6-droidspaces-4.9.179.zip
+
+        echo "--- zip 内容自检 ---"
+        unzip -l AnyKernel3-op6-droidspaces-4.9.179.zip | head -20
+        unzip -l AnyKernel3-op6-droidspaces-4.9.179.zip | grep -q 'Image.gz-dtb' \
+          || { echo "::error::zip 里没有 Image.gz-dtb"; exit 1; }
 
     - name: Upload artifacts
       if: always()
