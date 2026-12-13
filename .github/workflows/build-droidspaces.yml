@@ -1,0 +1,479 @@
+name: Build Droidspaces Kernel (OnePlus 6 / resukisu 4.19)
+
+on:
+  workflow_dispatch:
+    inputs:
+      toolchain:
+        description: "工具链"
+        required: true
+        type: choice
+        options:
+          - 'gcc49'
+          - 'clang'
+        default: 'gcc49'
+      enable_limits:
+        description: "启用 --cpus / --pids-limit (CFS_BANDWIDTH + CGROUP_PIDS)"
+        required: true
+        type: choice
+        options:
+          - 'Off'
+          - 'On'
+        default: 'Off'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+    - name: Checkout workflow repo
+      uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          bc build-essential libncurses5-dev libssl-dev \
+          xz-utils git bison flex libelf-dev python3 ccache \
+          device-tree-compiler zip
+
+    - name: Clone kernel source with submodules
+      run: |
+        echo "::group::Clone yeran155/kernel_oneplus6_resukisu"
+        git clone --depth=1 --recurse-submodules \
+          https://github.com/yeran155/kernel_oneplus6_resukisu \
+          kernel-op6
+        echo "::endgroup::"
+
+        cd kernel-op6
+        echo "--- 内核版本 ---"
+        head -5 Makefile
+        echo "--- KernelSU 子模块 ---"
+        ls KernelSU/ 2>&1 | head -10
+        echo "--- drivers/kernelsu ---"
+        ls drivers/kernelsu/ 2>&1 | head -10
+
+    - name: Fix KernelSU driver path
+      run: |
+        cd kernel-op6
+        # drivers/Makefile 里有 obj-$(CONFIG_KSU) += kernelsu/
+        # 但仓库中 drivers/kernelsu 可能是空的子模块占位，需要符号链接到 KernelSU
+        if [ ! -f drivers/kernelsu/Makefile ]; then
+          rm -rf drivers/kernelsu
+          ln -s ../KernelSU drivers/kernelsu
+          echo "已创建 drivers/kernelsu -> ../KernelSU 符号链接"
+        fi
+        ls -la drivers/kernelsu/ | head -8
+
+    - name: Verify source tree integrity
+      run: |
+        cd kernel-op6
+        echo "--- 关键文件 ---"
+        for f in \
+          arch/arm64/configs/vendor/enchilada_defconfig \
+          arch/arm64/boot/dts/qcom/enchilada.dtsi \
+          arch/arm64/boot/dts/qcom/sdm845_enchilada_soc.dtsi \
+          scripts/config \
+          drivers/oneplus/Kconfig
+        do
+          [ -f "$f" ] && echo "OK      $f" || echo "MISSING $f"
+        done
+
+        echo "--- cgroup 路径（4.19 布局）---"
+        if [ -f kernel/cgroup/cgroup.c ]; then
+          echo "OK      kernel/cgroup/cgroup.c"
+          grep -n "static int cgroup_add_file" kernel/cgroup/cgroup.c || echo "  警告: 未找到 cgroup_add_file"
+        elif [ -f kernel/cgroup.c ]; then
+          echo "OK      kernel/cgroup.c (旧布局)"
+          grep -n "static int cgroup_add_file" kernel/cgroup.c || echo "  警告: 未找到 cgroup_add_file"
+        else
+          echo "MISSING cgroup 源文件"
+        fi
+
+        echo "--- xt_qtaguid（补丁 1 目标）---"
+        if [ -f net/netfilter/xt_qtaguid.c ]; then
+          grep -n "static int iface_stat_fmt_proc_show" net/netfilter/xt_qtaguid.c || echo "  警告: 未找到目标函数"
+        else
+          echo "  xt_qtaguid.c 不存在，补丁 1 将跳过"
+        fi
+
+        echo "--- 确认无 gcc-wrapper（4.19 树不应有）---"
+        grep -n "gcc-wrapper" Makefile || echo "OK: Makefile 未使用 gcc-wrapper"
+
+    - name: Fetch toolchain
+      run: |
+        git clone --depth=1 -b lineage-19.1 \
+          https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 \
+          ndk-gcc
+        if [ "${{ github.event.inputs.toolchain }}" = "clang" ]; then
+          git clone --depth=1 -b lineage-20.0 \
+            https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b \
+            ndk-clang
+          echo "$(pwd)/ndk-clang/bin" >> $GITHUB_PATH
+        fi
+        echo "$(pwd)/ndk-gcc/bin" >> $GITHUB_PATH
+
+    - name: Generate defconfig
+      run: |
+        cd kernel-op6
+        if [ "${{ github.event.inputs.toolchain }}" = "clang" ]; then
+          make ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- vendor/enchilada_defconfig
+        else
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- vendor/enchilada_defconfig
+        fi
+
+        echo "--- 基线：命名空间状态（预期 PID/IPC/UTS 为关闭）---"
+        for k in NAMESPACES PID_NS IPC_NS UTS_NS USER_NS SYSVIPC POSIX_MQUEUE DEVTMPFS; do
+          grep -E "^(# )?CONFIG_${k}[= ]" .config || echo "ABSENT CONFIG_${k}"
+        done
+
+    - name: Apply Droidspaces config
+      run: |
+        cd kernel-op6
+
+        # ── 必需：命名空间（缺一个容器都起不来）──
+        scripts/config --enable NAMESPACES
+        scripts/config --enable PID_NS
+        scripts/config --enable IPC_NS
+        scripts/config --enable UTS_NS
+        scripts/config --enable USER_NS
+
+        # ── 必需：IPC 子系统 ──
+        scripts/config --enable SYSVIPC
+        scripts/config --enable SYSVIPC_SYSCTL
+        scripts/config --enable POSIX_MQUEUE
+        scripts/config --enable SYSVIPC_COMPAT
+
+        # ── 必需：seccomp / cgroup ──
+        scripts/config --enable SECCOMP
+        scripts/config --enable SECCOMP_FILTER
+        scripts/config --enable CGROUPS
+        scripts/config --enable CGROUP_DEVICE
+        scripts/config --enable CGROUP_SCHED
+        scripts/config --enable FAIR_GROUP_SCHED
+        scripts/config --enable CGROUP_FREEZER
+        scripts/config --enable CGROUP_NET_PRIO
+        scripts/config --enable CGROUP_CPUACCT
+        scripts/config --enable CGROUP_BPF
+
+        # ── 必需：内存限制 ──
+        scripts/config --enable MEMCG
+        scripts/config --enable MEMCG_SWAP
+        scripts/config --enable MEMCG_SWAP_ENABLED
+
+        # ── 必需：设备文件系统 ──
+        scripts/config --enable DEVTMPFS
+        scripts/config --enable DEVTMPFS_MOUNT
+
+        # ── 必需：OverlayFS / tmpfs xattr ──
+        scripts/config --enable OVERLAY_FS
+        scripts/config --enable TMPFS_POSIX_ACL
+        scripts/config --enable TMPFS_XATTR
+
+        # ── 必需：网络命名空间与 NAT ──
+        scripts/config --enable NET_NS
+        scripts/config --enable VETH
+        scripts/config --enable BRIDGE
+        scripts/config --enable NETFILTER
+        scripts/config --enable BRIDGE_NETFILTER
+        scripts/config --enable NETFILTER_ADVANCED
+        scripts/config --enable NF_CONNTRACK
+        scripts/config --enable NF_CONNTRACK_IPV4
+        scripts/config --enable NF_CONNTRACK_IPV6
+        scripts/config --enable NF_CONNTRACK_NETLINK
+        scripts/config --enable NF_NAT
+        scripts/config --enable NF_NAT_IPV4
+        scripts/config --enable NF_NAT_IPV6
+        scripts/config --enable NF_NAT_REDIRECT
+        scripts/config --enable NF_TABLES
+        scripts/config --enable IP_NF_IPTABLES
+        scripts/config --enable IP_NF_FILTER
+        scripts/config --enable IP_NF_NAT
+        scripts/config --enable IP_NF_TARGET_MASQUERADE
+        scripts/config --enable NETFILTER_XT_TARGET_MASQUERADE
+        scripts/config --enable NETFILTER_XT_TARGET_TCPMSS
+        scripts/config --enable NETFILTER_XT_MATCH_ADDRTYPE
+        scripts/config --enable IP_ADVANCED_ROUTER
+        scripts/config --enable IP_MULTIPLE_TABLES
+
+        # ── IPv6 NAT66 ──
+        scripts/config --enable IPV6
+        scripts/config --enable IPV6_MULTIPLE_TABLES
+        scripts/config --enable IP6_NF_IPTABLES
+        scripts/config --enable IP6_NF_FILTER
+        scripts/config --enable IP6_NF_MANGLE
+        scripts/config --enable IP6_NF_NAT
+        scripts/config --enable IP6_NF_TARGET_MASQUERADE
+
+        # ── Macvlan 模式 ──
+        scripts/config --enable MACVLAN
+
+        # ── UFW / Fail2ban 支持 ──
+        scripts/config --enable NETFILTER_XT_MATCH_COMMENT
+        scripts/config --enable NETFILTER_XT_MATCH_STATE
+        scripts/config --enable NETFILTER_XT_MATCH_CONNTRACK
+        scripts/config --enable NETFILTER_XT_MATCH_HL
+        scripts/config --enable IP_NF_TARGET_REJECT
+        scripts/config --enable IP6_NF_TARGET_REJECT
+        scripts/config --enable NETFILTER_XT_TARGET_LOG
+        scripts/config --enable IP_NF_TARGET_ULOG
+        scripts/config --enable NETFILTER_XT_MATCH_RECENT
+        scripts/config --enable NETFILTER_XT_MATCH_LIMIT
+        scripts/config --enable NETFILTER_XT_MATCH_HASHLIMIT
+        scripts/config --enable NETFILTER_XT_MATCH_OWNER
+        scripts/config --enable NETFILTER_XT_MATCH_PKTTYPE
+        scripts/config --enable NETFILTER_XT_MATCH_MARK
+        scripts/config --enable NETFILTER_XT_TARGET_MARK
+        scripts/config --enable IP_SET
+        scripts/config --enable IP_SET_HASH_IP
+        scripts/config --enable IP_SET_HASH_NET
+        scripts/config --enable NETFILTER_XT_SET
+        scripts/config --enable NETFILTER_NETLINK_QUEUE
+        scripts/config --enable NETFILTER_NETLINK_LOG
+        scripts/config --enable NETFILTER_XT_TARGET_NFLOG
+
+        # ── 固件加载 ──
+        scripts/config --enable FW_LOADER
+        scripts/config --enable FW_LOADER_USER_HELPER
+        scripts/config --enable FW_LOADER_COMPRESS
+
+        # ── 容器常用 ──
+        scripts/config --enable BLK_DEV_LOOP
+        scripts/config --enable EXT4_FS
+        scripts/config --enable FUSE_FS
+        scripts/config --enable TUN
+
+        # ── 必须关闭：否则容器内没网 ──
+        scripts/config --disable ANDROID_PARANOID_NETWORK
+
+        # ── 必须关闭：新 clang/GCC 下会因警告而中断编译 ──
+        scripts/config --disable CC_WERROR
+
+        # ── 缩小产物（原厂开启导致裸 Image 达 42 MB）──
+        scripts/config --disable DEBUG_INFO
+
+        # ── 模块签名：自签密钥会导致一加 vendor 模块拒绝加载 ──
+        scripts/config --disable MODULE_SIG
+        scripts/config --disable MODULE_SIG_FORCE
+        scripts/config --disable MODULE_SIG_ALL
+
+        # ── 可选：CPU 与进程数限制 ──
+        if [ "${{ github.event.inputs.enable_limits }}" = "On" ]; then
+          scripts/config --enable CFS_BANDWIDTH
+          scripts/config --enable CGROUP_PIDS
+        fi
+
+    - name: Resolve final config
+      run: |
+        cd kernel-op6
+
+        # KALLSYMS_BASE_RELATIVE 在 arm64 上是 Kconfig 默认 y，
+        # 只改 .config 会被 olddefconfig 还原，必须同时改 Kconfig 默认值
+        if grep -q '^config KALLSYMS_BASE_RELATIVE$' init/Kconfig; then
+          sed -i '/^config KALLSYMS_BASE_RELATIVE$/,/^[a-z]/s/default.*/default n/' init/Kconfig
+          echo "已改 init/Kconfig 中 KALLSYMS_BASE_RELATIVE 默认值为 n"
+        fi
+
+        if [ "${{ github.event.inputs.toolchain }}" = "clang" ]; then
+          make ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- olddefconfig
+        else
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- olddefconfig
+        fi
+
+        echo "=== 最终命名空间状态（必须全部 =y）==="
+        fail=0
+        for k in NAMESPACES PID_NS IPC_NS UTS_NS USER_NS SYSVIPC POSIX_MQUEUE DEVTMPFS; do
+          line=$(grep -E "^(# )?CONFIG_${k}[= ]" .config || echo "ABSENT CONFIG_${k}")
+          echo "$line"
+          echo "$line" | grep -q "=y" || fail=1
+        done
+        if [ "$fail" = "1" ]; then
+          echo "::error::命名空间配置未全部生效，构建中止"
+          exit 1
+        fi
+
+        echo "=== 必须为关闭的项 ==="
+        grep -E "ANDROID_PARANOID_NETWORK|CC_WERROR|DEBUG_INFO|MODULE_SIG" .config
+
+        echo "=== cmdline（注意 cgroup_disable）==="
+        grep CONFIG_CMDLINE .config || echo "(无 CONFIG_CMDLINE)"
+
+        echo "=== LOCALVERSION ==="
+        grep CONFIG_LOCALVERSION .config
+
+    - name: Apply Droidspaces patches
+      run: |
+        cd kernel-op6
+
+        # ── 补丁 1：xt_qtaguid 内核崩溃修复（非致命）──
+        python3 - <<'PYEOF'
+        import sys, os
+        p = 'net/netfilter/xt_qtaguid.c'
+        if not os.path.exists(p):
+            print('PATCH01 SKIP: 文件不存在')
+            sys.exit(0)
+        s = open(p, encoding='utf-8', errors='replace').read()
+
+        old_decl = '\tstruct rtnl_link_stats64 dev_stats, *stats;\n'
+        new_decl = '\tstruct rtnl_link_stats64 *stats;\n'
+        if old_decl not in s:
+            print('PATCH01 SKIP: 未找到 dev_stats 声明')
+            sys.exit(0)
+
+        # 兼容两种缩进风格（tab 深度可能不同）
+        applied = False
+        for indent in ('\t\t\t\t      ', '\t\t\t\t\t', '\t\t\t\t    '):
+            old_block = (
+                '\tif (iface_entry->active) {\n'
+                '\t\tstats = dev_get_stats(iface_entry->net_dev,\n'
+                + indent + '&dev_stats);\n'
+                '\t} else {\n'
+                '\t\tstats = &no_dev_stats;\n'
+                '\t}\n'
+            )
+            if old_block in s:
+                s = s.replace(old_decl, new_decl, 1)
+                s = s.replace(old_block, '\tstats = &no_dev_stats;\n\n', 1)
+                applied = True
+                break
+
+        if not applied:
+            print('PATCH01 SKIP: 未匹配到 active 分支（缩进不符）')
+            sys.exit(0)
+
+        open(p, 'w', encoding='utf-8').write(s)
+        print('PATCH01 APPLIED')
+        PYEOF
+
+        # ── 补丁 2：恢复 cgroup 文件前缀处理（关键）──
+        python3 - <<'PYEOF'
+        import re, sys, os
+        cands = ['kernel/cgroup/cgroup.c', 'kernel/cgroup.c']
+        p = next((c for c in cands if os.path.exists(c)), None)
+        if not p:
+            print('PATCH02 FAIL: 找不到 cgroup 源文件')
+            sys.exit(1)
+        print('PATCH02 目标文件:', p)
+
+        s = open(p, encoding='utf-8', errors='replace').read()
+
+        if 'kernfs_create_link(cgrp->kn, name, kn)' in s:
+            print('PATCH02 SKIP: 已存在')
+            sys.exit(0)
+
+        m = re.search(
+            r'(static int cgroup_add_file\([^)]*\).*?'
+            r'spin_unlock_irq\(&cgroup_file_kn_lock\);\s*\n\s*\}\s*\n)'
+            r'(\s*return 0;\s*\n\s*\})',
+            s, re.S)
+        if not m:
+            print('PATCH02 FAIL: 未找到插入点')
+            sys.exit(1)
+
+        ins = (
+            '\n'
+            '\tif (cft->ss && (cgrp->root->flags & CGRP_ROOT_NOPREFIX) '
+            '&& !(cft->flags & CFTYPE_NO_PREFIX)) {\n'
+            '\t\tsnprintf(name, CGROUP_FILE_NAME_MAX, "%s.%s", '
+            'cft->ss->name, cft->name);\n'
+            '\t\tkernfs_create_link(cgrp->kn, name, kn);\n'
+            '\t}\n'
+        )
+        s = s[:m.end(1)] + ins + s[m.end(1):]
+        open(p, 'w', encoding='utf-8').write(s)
+        print('PATCH02 APPLIED')
+        PYEOF
+
+        echo "--- 校验补丁结果 ---"
+        grep -rn "kernfs_create_link(cgrp->kn" kernel/cgroup*.c kernel/cgroup/*.c 2>/dev/null || echo "警告: 补丁 2 未生效"
+
+    - name: Build kernel
+      run: |
+        cd kernel-op6
+        export KBUILD_BUILD_USER="droidspaces"
+        export KBUILD_BUILD_HOST="op6-build"
+
+        # HOSTCFLAGS 追加 -fcommon：GCC 10+ 默认 -fno-common，
+        # 会导致 scripts/dtc 的 yylloc 重复定义而链接失败。
+        if [ "${{ github.event.inputs.toolchain }}" = "clang" ]; then
+          export PATH="$GITHUB_WORKSPACE/ndk-clang/bin:$GITHUB_WORKSPACE/ndk-gcc/bin:$PATH"
+          make ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- \
+            LLVM_IAS=1 \
+            HOSTCFLAGS="-fcommon" \
+            KCFLAGS="-Wno-error=unknown-warning-option -Wno-format \
+                     -Wno-return-type -Wno-implicit-int \
+                     -Wno-unused-but-set-variable -Wno-unused-variable \
+                     -U__FORTIFY_SOURCE" \
+            -j$(nproc) 2>&1 | tee build.log
+        else
+          export PATH="$GITHUB_WORKSPACE/ndk-gcc/bin:$PATH"
+          make ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-android- \
+            HOSTCFLAGS="-fcommon" \
+            -j$(nproc) 2>&1 | tee build.log
+        fi
+
+        echo "--- 产物检查 ---"
+        ls -la arch/arm64/boot/Image* || true
+        if [ ! -f arch/arm64/boot/Image.gz-dtb ] && [ ! -f arch/arm64/boot/Image.gz ]; then
+          echo "::error::未生成内核镜像"
+          tail -80 build.log
+          exit 1
+        fi
+
+    - name: Package with AnyKernel3
+      run: |
+        cd kernel-op6
+        git clone --depth=1 https://github.com/osm0sis/AnyKernel3 anykernel
+
+        cat > anykernel/anykernel.sh <<'AKSH'
+        ### AnyKernel properties
+        kernel.string=Droidspaces Kernel for OnePlus 6 (enchilada) 4.19
+        do.devicecheck=0
+        do.modules=0
+        do.cleanup=1
+        do.cleanuponabort=0
+        device.name1=OnePlus6
+        device.name2=enchilada
+        device.name3=ONEPLUS A6000
+        device.name4=oneplus6
+        supported.versions=
+        supported.patchlevels=
+
+        ## boot partition
+        block=/dev/block/bootdevice/by-name/boot;
+
+        do.systemless=0
+        AKSH
+
+        cp arch/arm64/boot/Image.gz-dtb anykernel/ 2>/dev/null || \
+          cp arch/arm64/boot/Image.gz anykernel/
+        ls -la anykernel/Image*
+
+        cd anykernel
+        zip -r9 ../AnyKernel3-op6-droidspaces.zip . -x ".git/*" "*.zip"
+
+    - name: Upload artifacts
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: droidspaces-op6-kernel
+        path: |
+          kernel-op6/arch/arm64/boot/Image.gz-dtb
+          kernel-op6/arch/arm64/boot/Image.gz
+          kernel-op6/arch/arm64/boot/Image
+          kernel-op6/.config
+          AnyKernel3-op6-droidspaces.zip
+        if-no-files-found: warn
+
+    - name: Upload build log
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: build-log
+        path: kernel-op6/build.log
+        if-no-files-found: warn
