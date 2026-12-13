@@ -367,6 +367,15 @@ jobs:
         scripts/config --set-str LOCALVERSION "-perf+"
         scripts/config --disable LOCALVERSION_AUTO
 
+        # ── 设备树：Image.gz-dtb 只追加基表 sdm845-v2.1 ──
+        # 一加 6 的 DT 是两段式：
+        #   boot.img 尾部 = sdm845-v2.1.dtb（高通基表）
+        #   dtbo 分区   = enchilada-*-overlay.dtbo（/plugin/ 叠加片，我们不刷）
+        # 不指定这个 NAME 时，boot/Makefile 用 `find dts -name *.dtb` 兜底，
+        # 等于把整棵树的 dtb 都塞进内核尾部，既没必要也会连带编译
+        # 树里已损坏的参考板。显式锁定基表即可。
+        scripts/config --set-str BUILD_ARM64_APPENDED_DTB_IMAGE_NAMES "sdm845-v2.1"
+
         # ── 可选：CPU 与进程数限制 ──
         if [ "${{ github.event.inputs.enable_limits }}" = "On" ]; then
           scripts/config --enable CFS_BANDWIDTH
@@ -400,6 +409,12 @@ jobs:
 
         echo "=== cmdline ==="
         grep CONFIG_CMDLINE .config || echo "(无 CONFIG_CMDLINE)"
+
+        echo "=== 设备树打包项（应只有 sdm845-v2.1，且无 DT_OVERLAY）==="
+        grep -E "BUILD_ARM64_APPENDED_DTB|BUILD_ARM64_DT_OVERLAY" .config || echo "(DT_OVERLAY 未设置，符合预期)"
+        grep -q '^CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE_NAMES="sdm845-v2.1"' .config \
+          && echo "OK: 只追加 sdm845-v2.1.dtb" \
+          || { echo "::error::DTB 名称未生效"; exit 1; }
 
     - name: Apply Droidspaces patches
       run: |
@@ -488,18 +503,38 @@ jobs:
     - name: Fix device tree list
       run: |
         cd kernel-op6
-        # sdm845-cdp.dtsi:236 引用 &dsi_r63417_truly_1080_cmd，但该面板节点
-        # 定义在 dsi-panel-r63417-truly-1080p-cmd.dtsi 里却没被 include，
-        # 是 OnePlus OSS 发布中 CDP 开发板的历史缺陷。
-        # CDP 是高通参考板，一加 6 用的是 enchilada，直接剔除 CDP 设备树。
-        MK=arch/arm64/boot/dts/qcom/Makefile
-        cp "$MK" "$MK.bak"
-        sed -i '/^[[:space:]]*sdm845.*-cdp\.dtb/d' "$MK"
-        echo "--- 剔除的 CDP 条目 ---"
-        diff "$MK.bak" "$MK" | grep '^<' || echo "(无)"
-        rm -f "$MK.bak"
-        echo "--- 保留的 sdm845 dtb ---"
-        sed -n '/dtb-$(CONFIG_ARCH_SDM845)/,/^endif/p' "$MK" | head -25
+        # 上一轮踩的坑：非 overlay 分支的 dtb 列表里有 17 个高通参考板，
+        # 其中 sdm845-interposer-sdm670-mtp.dtb 依赖的 sdm845-interposer-pm660.dtsi
+        # 引用了本树中已被裁掉的相机标签（led_flash_rear / eeprom_rear /
+        # actuator_regulator ...），必然 FATAL ERROR: Label or path not found。
+        # 这是 OnePlus OSS 包里参考板胶水代码的残留，与 enchilada 无关。
+        #
+        # 一加 6 真正需要的只有基表 sdm845-v2.1.dtb（overlay 在 dtbo 分区，
+        # 不随 boot.img 更新）。所以把整段 sdm845 dtb 列表压成基表一项。
+        python3 - <<'PYEOF'
+        p = 'arch/arm64/boot/dts/qcom/Makefile'
+        lines = open(p).read().split('\n')
+        out, i, hit = [], 0, 0
+        while i < len(lines):
+            if lines[i].startswith('dtb-$(CONFIG_ARCH_SDM845) += sdm845-sim.dtb'):
+                out.append('dtb-$(CONFIG_ARCH_SDM845) += sdm845-v2.1.dtb')
+                # 吃掉反斜杠续行
+                while lines[i].rstrip().endswith('\\'):
+                    i += 1
+                i += 1
+                hit += 1
+                continue
+            out.append(lines[i])
+            i += 1
+        assert hit == 1, '期望命中 1 处 sdm845 dtb 列表，实际 %d' % hit
+        open(p, 'w').write('\n'.join(out))
+        print('OK: sdm845 dtb 列表已压成 sdm845-v2.1.dtb')
+        PYEOF
+
+        echo "--- 改写后的 sdm845 dtb 条目 ---"
+        grep -n "CONFIG_ARCH_SDM845" arch/arm64/boot/dts/qcom/Makefile
+        echo "--- 确认基表 dts 存在 ---"
+        ls -la arch/arm64/boot/dts/qcom/sdm845-v2.1.dts
 
     - name: Fix local header include paths
       run: |
