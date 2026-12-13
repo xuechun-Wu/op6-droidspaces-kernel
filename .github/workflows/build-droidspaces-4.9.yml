@@ -540,15 +540,26 @@ jobs:
         export KBUILD_BUILD_HOST="op6-build"
         export PATH="$GITHUB_WORKSPACE/ndk-gcc/bin:$PATH"
 
-        # CC 必须显式指定以绕过 scripts/gcc-wrapper.py：
-        # 它是 Python 2 语法（print >> sys.stderr），
-        # 在 Ubuntu 22.04 的 Python 3 下会 TypeError 中断编译。
+        # ① CC 必须显式指定以绕过 scripts/gcc-wrapper.py：
+        #    它是 Python 2 语法（print >> sys.stderr），
+        #    在 Ubuntu 22.04 的 Python 3 下会 TypeError 中断编译。
         #
-        # 不覆盖 HOSTCFLAGS：4.9 Makefile 里它是 := 赋值（覆盖式而非追加），
-        # 覆盖会丢掉 -std=gnu89 等默认值。GCC 4.9 也不需要 -fcommon。
+        # ② HOSTCFLAGS 必须带 -fcommon：它影响的是**宿主编译器**
+        #    （Ubuntu 的 gcc 11），不是交叉的 GCC 4.9。gcc 10+ 默认
+        #    -fno-common，会让 scripts/dtc 的 yylloc 重复定义而链接失败。
+        #    注意 4.9 Makefile 里 HOSTCFLAGS 是 := 赋值（覆盖式），
+        #    所以必须连默认值一起带上，否则会丢掉 -std=gnu89。
+        #
+        # ③ 建空 .scmversion：scripts/setlocalversion 第 37 行会直接
+        #    cat 它并返回空，从而不再追加 "+"。否则
+        #    CONFIG_LOCALVERSION="-perf+" 会被加成 "-perf++"，
+        #    与手机 vendor 模块的 4.9.179-perf+ 不匹配而拒绝加载。
+        touch .scmversion
+
         make ARCH=arm64 \
           CROSS_COMPILE=aarch64-linux-android- \
           CC=aarch64-linux-android-gcc \
+          HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
           -j$(nproc) 2>&1 | tee build.log
 
         echo "--- vermagic 校验 ---"
