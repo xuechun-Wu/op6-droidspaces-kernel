@@ -98,4 +98,43 @@ if detail:
     for x in detail[:12]:
         print('  ' + x, file=sys.stderr)
 
+# ── 额外检查：TRACE_INCLUDE_PATH 用了相对路径的 trace 头文件 ──
+# 这类头文件会被 include/trace/define_trace.h 展开成
+# #include "<TRACE_INCLUDE_PATH>/<TRACE_INCLUDE_FILE>.h"，
+# 需要对应的 -I 指向它期望的基准目录。
+trace_re = re.compile(
+    r'#\s*define\s+TRACE_INCLUDE_PATH\s+(\S+)', re.M)
+trace_hits = []
+for top in SCAN_ROOTS:
+    base = os.path.join(SRC, top)
+    if not os.path.isdir(base):
+        continue
+    for dp, dn, fn in os.walk(base):
+        dn[:] = [x for x in dn if x != '.git']
+        for f in fn:
+            if not f.endswith('.h'):
+                continue
+            try:
+                text = open(os.path.join(dp, f),
+                            encoding='utf-8', errors='replace').read()
+            except OSError:
+                continue
+            for m in trace_re.finditer(text):
+                val = m.group(1).strip('"\'')
+                if val in ('.', '..'):
+                    rel = os.path.relpath(dp, SRC).replace('\\', '/')
+                    trace_hits.append((rel, f, val))
+
+if trace_hits:
+    print('发现 %d 处 TRACE_INCLUDE_PATH 相对路径（需要 -I 基准目录）:'
+          % len(trace_hits), file=sys.stderr)
+    seen = set()
+    for rel, f, val in trace_hits:
+        k = (rel, val)
+        if k in seen:
+            continue
+        seen.add(k)
+        print('  %-56s %s -> TRACE_INCLUDE_PATH %s' % (rel, f, val),
+              file=sys.stderr)
+
 print(' '.join('-I%s' % d for d in dirs))
