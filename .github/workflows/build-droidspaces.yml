@@ -397,65 +397,82 @@ jobs:
     - name: Fix local header include paths
       run: |
         cd kernel-op6
-        # 高通/一加代码里大量使用 <xxx.h> 引用同目录头文件，
+        # 高通/一加代码大量用 <xxx.h> 引用非标准路径下的头文件，
         # 并依赖 define_trace.h 的 ./trace.h 相对路径。
-        # clang 比 GCC 严格，不加 -I$(src) 会直接 fatal error。
+        # clang 比 GCC 严格，缺 -I 会直接 fatal error。
+        # 这里先索引全树头文件位置，再为每个目录补上实际需要的 -I。
         python3 - <<'PYEOF'
-        import os, re, sys
+        import os, re, collections
 
-        roots = ['drivers', 'techpack', 'net', 'sound']
-        inc_re = re.compile(r'^\s*#\s*include\s*<([^>]+)>', re.M)
-        added = []
+        ROOTS = ['drivers', 'techpack', 'net', 'sound', 'include', 'arch']
+        inc_re = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
 
-        for root in roots:
+        # 1) 索引：头文件名 -> 所在目录（相对源码根）
+        index = collections.defaultdict(set)
+        for root in ROOTS:
             if not os.path.isdir(root):
                 continue
-            for dirpath, dirnames, filenames in os.walk(root):
-                if 'Makefile' not in filenames:
+            for dp, dn, fn in os.walk(root):
+                for f in fn:
+                    if f.endswith('.h'):
+                        index[f].add(dp)
+
+        print('索引头文件 %d 个名字' % len(index))
+
+        # 2) 逐目录分析需要哪些 -I
+        touched = 0
+        for root in ROOTS:
+            if not os.path.isdir(root):
+                continue
+            for dp, dn, fn in os.walk(root):
+                if 'Makefile' not in fn:
                     continue
-                mk = os.path.join(dirpath, 'Makefile')
+                mk = os.path.join(dp, 'Makefile')
+                local = {f for f in fn if f.endswith('.h')}
+                need = set()
 
-                need = False
-                # 1) 目录里有 trace 文件
-                if any('trace' in f for f in filenames):
-                    need = True
-                # 2) 同目录 .c 用尖括号引用了本目录存在的头文件
-                if not need:
-                    local_h = {f for f in filenames if f.endswith('.h')}
-                    for f in filenames:
-                        if not f.endswith('.c'):
+                # trace 文件一律加自身目录
+                if any('trace' in f for f in fn):
+                    need.add('$(src)')
+
+                for f in fn:
+                    if not f.endswith(('.c', '.h')):
+                        continue
+                    try:
+                        txt = open(os.path.join(dp, f),
+                                   encoding='utf-8', errors='replace').read()
+                    except OSError:
+                        continue
+                    for inc in inc_re.findall(txt):
+                        base = os.path.basename(inc)
+                        if base in local:
+                            # 同目录存在，但如果是尖括号仍需 -I$(src)
+                            need.add('$(src)')
                             continue
-                        try:
-                            txt = open(os.path.join(dirpath, f),
-                                       encoding='utf-8', errors='replace').read()
-                        except OSError:
+                        cands = index.get(base)
+                        if not cands or len(cands) > 5:
                             continue
-                        for inc in inc_re.findall(txt):
-                            base = os.path.basename(inc)
-                            if base in local_h:
-                                need = True
-                                break
-                        if need:
-                            break
+                        for c in cands:
+                            rel = os.path.relpath(c, dp)
+                            need.add('$(src)/' + rel.replace(os.sep, '/'))
 
                 if not need:
                     continue
-
                 try:
                     cur = open(mk, encoding='utf-8', errors='replace').read()
                 except OSError:
                     continue
-                if 'ccflags-y += -I$(src)' in cur:
+                todo = [n for n in sorted(need)
+                        if ('-I' + n) not in cur and ('-I%s' % n) not in cur]
+                if not todo:
                     continue
                 with open(mk, 'a', encoding='utf-8') as fh:
-                    fh.write('\nccflags-y += -I$(src)\n')
-                added.append(dirpath)
+                    fh.write('\n')
+                    for n in todo:
+                        fh.write('ccflags-y += -I%s\n' % n)
+                touched += 1
 
-        print('已为 %d 个目录追加 ccflags-y += -I$(src)' % len(added))
-        for d in added[:40]:
-            print('  ', d)
-        if len(added) > 40:
-            print('   ... 另有 %d 个' % (len(added) - 40))
+        print('已修正 %d 个目录的 include 路径' % touched)
         PYEOF
 
     - name: Build kernel
