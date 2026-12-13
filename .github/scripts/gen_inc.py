@@ -24,6 +24,35 @@ SRC = sys.argv[1] if len(sys.argv) > 1 else '.'
 SKIP_TOP = {'.git', 'Documentation', 'tools', 'samples', 'usr', 'virt',
             'scripts', 'certs', 'firmware', 'KernelSU', 'Kbuild'}
 
+# 只扫真正参与 arm64 编译的子树。
+# 全树扫描会把 arch/powerpc、drivers/uwb、drivers/gpu/drm/nouveau 这类
+# 与本平台无关的代码也收进来，产生 1800+ 个 -I，既拖慢编译又容易遮蔽。
+SCAN_ROOTS = ['drivers', 'techpack', 'sound', 'net', 'fs', 'block',
+              'kernel', 'mm', 'security', 'crypto', 'ipc', 'lib',
+              'arch/arm64']
+
+# 明确排除的子目录（非 arm64 平台代码，编译时不会被选中）
+SKIP_SUB = (
+    'arch/arm/', 'arch/powerpc/', 'arch/x86/', 'arch/mips/',
+    'arch/s390/', 'arch/sparc/', 'arch/ia64/', 'arch/alpha/',
+    'arch/arc/', 'arch/avr32/', 'arch/blackfin/', 'arch/c6x/',
+    'arch/cris/', 'arch/frv/', 'arch/h8300/', 'arch/hexagon/',
+    'arch/m32r/', 'arch/m68k/', 'arch/metag/', 'arch/microblaze/',
+    'arch/mn10300/', 'arch/nios2/', 'arch/openrisc/', 'arch/parisc/',
+    'arch/sh/', 'arch/tile/', 'arch/um/', 'arch/unicore32/',
+    'arch/xtensa/', 'arch/score/',
+    'drivers/uwb/', 'drivers/gpu/drm/nouveau/', 'drivers/gpu/drm/radeon/',
+    'drivers/gpu/drm/amd/', 'drivers/gpu/drm/i915/', 'drivers/staging/',
+    'drivers/net/wireless/ath/', 'drivers/media/dvb-frontends/',
+    'drivers/infiniband/', 'drivers/scsi/', 'drivers/mtd/',
+    'sound/soc/blackfin/', 'sound/soc/sh/', 'sound/soc/pxa/',
+    'sound/soc/omap/', 'sound/soc/kirkwood/', 'sound/soc/davinci/',
+)
+
+
+def skipped(rel):
+    return any(rel == s.rstrip('/') or rel.startswith(s) for s in SKIP_SUB)
+
 inc_re = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
 
 
@@ -42,6 +71,22 @@ def is_std_dir(d):
 
 
 def walk_src(root):
+    """遍历参与编译的子树。root 为内核源码根。"""
+    for top in SCAN_ROOTS:
+        base = os.path.join(root, top)
+        if not os.path.isdir(base):
+            continue
+        for dp, dn, fn in os.walk(base):
+            rel = os.path.relpath(dp, root).replace('\\', '/')
+            dn[:] = [x for x in dn if x != '.git']
+            if skipped(rel):
+                dn[:] = []
+                continue
+            yield rel, fn
+
+
+def walk_all(root):
+    """索引全树头文件用：范围要广，避免漏掉可被引用的头文件。"""
     for dp, dn, fn in os.walk(root):
         rel = os.path.relpath(dp, root).replace('\\', '/')
         if rel == '.':
@@ -54,7 +99,7 @@ def walk_src(root):
 
 # ── 1. 索引所有头文件：basename -> {所在目录} ──
 index = collections.defaultdict(set)
-for rel, fn in walk_src(SRC):
+for rel, fn in walk_all(SRC):
     for f in fn:
         if f.endswith('.h'):
             index[f].add(rel)
@@ -79,9 +124,28 @@ for rel, fn in walk_src(SRC):
 
         for m in inc_re.finditer(text):
             name = m.group(1)
+
+            # 跳过编译器内置头与构建期生成的头，它们不靠 -I 解决
+            if name in ('stdarg.h', 'stddef.h', 'stdbool.h'):
+                continue
+            if name.startswith('generated/'):
+                continue
+            if name == 'linux/version.h' or name == 'linux/utsrelease.h':
+                continue
+
+            # 以 ../ 开头的相对引用：按「引用方目录 + 该相对路径」解析，
+            # 解析出的目录不一定在标准路径里（如 drivers/net/wireless/../wifi.h）
+            if name.startswith('../'):
+                tgt = os.path.normpath(os.path.join(rel, os.path.dirname(name))) \
+                    .replace('\\', '/')
+                if tgt.startswith('..'):
+                    continue
+                if not is_std_dir(tgt):
+                    need[tgt] += 1
+                continue
+
             base = os.path.basename(name)
             sub = os.path.dirname(name)          # 可能为空
-            same_dir = (rel == sub) if sub else True
 
             cands = index.get(base)
             if not cands:
