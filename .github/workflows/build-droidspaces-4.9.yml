@@ -102,6 +102,25 @@ jobs:
         fi
         echo "$(pwd)/ndk-gcc/bin" >> $GITHUB_PATH
 
+    - name: Create drivers/oneplus stub
+      run: |
+        cd kernel-op6
+        # OnePlus OSS 发布缺失 drivers/oneplus/ 整个目录，但
+        # drivers/Kconfig:215 和 drivers/Makefile:184 都引用它，
+        # 不补会导致 make defconfig 直接失败。
+        # 目录内原有一加私有符号（指纹 / exFAT / 调度），
+        # Droidspaces 不需要，用空桩文件让 Kconfig 解析通过，
+        # 这些符号会被 olddefconfig 自动丢弃。
+        if [ ! -d drivers/oneplus ]; then
+          mkdir -p drivers/oneplus
+          printf '# OnePlus 私有驱动未在 OSS 发布，此处为空桩\n' > drivers/oneplus/Kconfig
+          printf '# OnePlus 私有驱动未在 OSS 发布，此处为空桩\n' > drivers/oneplus/Makefile
+          echo "已创建 drivers/oneplus 空桩（Kconfig + Makefile）"
+        else
+          echo "drivers/oneplus 已存在，跳过"
+          ls drivers/oneplus/ | head
+        fi
+
     - name: Generate defconfig
       run: |
         cd kernel-op6
