@@ -266,10 +266,16 @@ jobs:
         done
 
         echo "=== 必须为关闭的项 ==="
+        # 注意：子选项在父选项被关闭后会从 .config 里整体消失（例如关掉
+        # MODULE_SIG 后 MODULE_SIG_FORCE 不再出现），这种情况比
+        # "# ... is not set" 更彻底，同样算通过。
         for k in ANDROID_PARANOID_NETWORK MODULE_SIG_FORCE MODVERSIONS DEBUG_INFO; do
           line=$(grep -E "^(# )?CONFIG_${k}[= ]" .config || echo "ABSENT CONFIG_${k}")
           echo "  $line"
-          echo "$line" | grep -q "is not set" || fail=1
+          case "$line" in
+            *"is not set"*|ABSENT*) : ;;
+            *) fail=1 ;;
+          esac
         done
 
         echo "=== vermagic 关键项 ==="
