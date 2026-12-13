@@ -8,9 +8,9 @@ on:
         required: true
         type: choice
         options:
-          - 'gcc49'
           - 'clang'
-        default: 'gcc49'
+          - 'gcc11'
+        default: 'clang'
       enable_limits:
         description: "启用 --cpus / --pids-limit (CFS_BANDWIDTH + CGROUP_PIDS)"
         required: true
@@ -102,25 +102,31 @@ jobs:
 
     - name: Fetch toolchain
       run: |
+        # 4.19 内核要求 GCC >= 5.1，GCC 4.9 会被 compiler-gcc.h 拒绝。
+        # 默认用 NDK clang r416183b (LLVM 12.0.5) —— 一加 7 Pro 实测能开机的组合。
+        git clone --depth=1 -b lineage-20.0 \
+          https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b \
+          ndk-clang
+        echo "$(pwd)/ndk-clang/bin" >> $GITHUB_PATH
+
+        # NDK GCC 4.9 作为汇编器/链接器后备放进 PATH
         git clone --depth=1 -b lineage-19.1 \
           https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 \
           ndk-gcc
-        if [ "${{ github.event.inputs.toolchain }}" = "clang" ]; then
-          git clone --depth=1 -b lineage-20.0 \
-            https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b \
-            ndk-clang
-          echo "$(pwd)/ndk-clang/bin" >> $GITHUB_PATH
-        fi
         echo "$(pwd)/ndk-gcc/bin" >> $GITHUB_PATH
+
+        if [ "${{ github.event.inputs.toolchain }}" = "gcc11" ]; then
+          sudo apt-get install -y gcc-11-aarch64-linux-gnu
+          echo "已安装 gcc-11-aarch64-linux-gnu（实验性，未验证能否开机）"
+        fi
 
     - name: Generate defconfig
       run: |
         cd kernel-op6
         if [ "${{ github.event.inputs.toolchain }}" = "clang" ]; then
-          make ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-android- vendor/enchilada_defconfig
+          make ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-android- vendor/enchilada_defconfig
         else
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- vendor/enchilada_defconfig
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- vendor/enchilada_defconfig
         fi
 
         echo "--- 基线：命名空间状态（预期 PID/IPC/UTS 为关闭）---"
@@ -276,10 +282,9 @@ jobs:
         fi
 
         if [ "${{ github.event.inputs.toolchain }}" = "clang" ]; then
-          make ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-android- olddefconfig
+          make ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-android- olddefconfig
         else
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- olddefconfig
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
         fi
 
         echo "=== 最终命名空间状态（必须全部 =y）==="
@@ -397,12 +402,13 @@ jobs:
 
         # HOSTCFLAGS 追加 -fcommon：GCC 10+ 默认 -fno-common，
         # 会导致 scripts/dtc 的 yylloc 重复定义而链接失败。
+        export PATH="$GITHUB_WORKSPACE/ndk-clang/bin:$GITHUB_WORKSPACE/ndk-gcc/bin:$PATH"
+
         if [ "${{ github.event.inputs.toolchain }}" = "clang" ]; then
-          export PATH="$GITHUB_WORKSPACE/ndk-clang/bin:$GITHUB_WORKSPACE/ndk-gcc/bin:$PATH"
+          # 该 4.19 树的 Makefile 支持 LLVM=1，会自动把 CC/LD/AR/NM/OBJCOPY 换成 llvm 工具
           make ARCH=arm64 \
-            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            LLVM=1 LLVM_IAS=1 \
             CROSS_COMPILE=aarch64-linux-android- \
-            LLVM_IAS=1 \
             HOSTCFLAGS="-fcommon" \
             KCFLAGS="-Wno-error=unknown-warning-option -Wno-format \
                      -Wno-return-type -Wno-implicit-int \
@@ -410,9 +416,8 @@ jobs:
                      -U__FORTIFY_SOURCE" \
             -j$(nproc) 2>&1 | tee build.log
         else
-          export PATH="$GITHUB_WORKSPACE/ndk-gcc/bin:$PATH"
           make ARCH=arm64 \
-            CROSS_COMPILE=aarch64-linux-android- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
             HOSTCFLAGS="-fcommon" \
             -j$(nproc) 2>&1 | tee build.log
         fi
