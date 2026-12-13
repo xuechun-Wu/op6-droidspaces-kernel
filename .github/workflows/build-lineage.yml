@@ -546,6 +546,17 @@ jobs:
           -e 's|^IS_SLOT_DEVICE=.*|IS_SLOT_DEVICE=0;|' \
           anykernel.sh
 
+        # 设备名必须改掉：模板里是 maguro/toro/... 这些 Galaxy Nexus 的名字。
+        # do.devicecheck=0 时刷机脚本不校验，但万一有人把它改成 1，
+        # 或将来 AK3 改变行为，带着别人的设备名就是隐患。
+        sed -i \
+          -e 's|^device.name1=.*|device.name1=enchilada|' \
+          -e 's|^device.name2=.*|device.name2=OnePlus6|' \
+          -e 's|^device.name3=.*|device.name3=ONEPLUS A6000|' \
+          -e 's|^device.name4=.*|device.name4=oneplus6|' \
+          -e 's|^device.name5=.*|device.name5=|' \
+          anykernel.sh
+
         echo "--- anykernel.sh 关键行 ---"
         grep -nE '^(kernel\.string|do\.(devicecheck|modules|systemless|cleanup)|BLOCK|IS_SLOT_DEVICE|RAMDISK_COMPRESSION)' anykernel.sh || true
 
@@ -558,6 +569,15 @@ jobs:
           || { echo "::error::anykernel.sh 未引入 ak3-core.sh"; exit 1; }
         grep -q 'BLOCK=/dev/block/bootdevice/by-name/boot;' anykernel.sh \
           || { echo "::error::BLOCK 未被改写，刷错分区风险"; exit 1; }
+        grep -q '^device.name1=enchilada' anykernel.sh \
+          || { echo "::error::device.name1 未改成 enchilada"; exit 1; }
+        if grep -qE '^device.name[0-9]+=(maguro|toro|toroplus|tuna)' anykernel.sh; then
+          echo "::error::仍残留模板设备名"; exit 1
+        fi
+
+        # 剔除上游仓库自带的 .github（只是 AnyKernel3 的赞助链接配置），
+        # 与本包无关，留着只会让刷机包多出一层无关目录。
+        rm -rf .github
 
         ls -la Image.gz-dtb
         zip -r9 ../AnyKernel3-op6-droidspaces-4.9.179.zip . -x ".git/*" "*.zip"
