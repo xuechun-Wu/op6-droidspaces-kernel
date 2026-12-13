@@ -394,6 +394,70 @@ jobs:
         echo "--- 校验补丁结果 ---"
         grep -rn "kernfs_create_link(cgrp->kn" kernel/cgroup*.c kernel/cgroup/*.c 2>/dev/null || echo "警告: 补丁 2 未生效"
 
+    - name: Fix local header include paths
+      run: |
+        cd kernel-op6
+        # 高通/一加代码里大量使用 <xxx.h> 引用同目录头文件，
+        # 并依赖 define_trace.h 的 ./trace.h 相对路径。
+        # clang 比 GCC 严格，不加 -I$(src) 会直接 fatal error。
+        python3 - <<'PYEOF'
+        import os, re, sys
+
+        roots = ['drivers', 'techpack', 'net', 'sound']
+        inc_re = re.compile(r'^\s*#\s*include\s*<([^>]+)>', re.M)
+        added = []
+
+        for root in roots:
+            if not os.path.isdir(root):
+                continue
+            for dirpath, dirnames, filenames in os.walk(root):
+                if 'Makefile' not in filenames:
+                    continue
+                mk = os.path.join(dirpath, 'Makefile')
+
+                need = False
+                # 1) 目录里有 trace 文件
+                if any('trace' in f for f in filenames):
+                    need = True
+                # 2) 同目录 .c 用尖括号引用了本目录存在的头文件
+                if not need:
+                    local_h = {f for f in filenames if f.endswith('.h')}
+                    for f in filenames:
+                        if not f.endswith('.c'):
+                            continue
+                        try:
+                            txt = open(os.path.join(dirpath, f),
+                                       encoding='utf-8', errors='replace').read()
+                        except OSError:
+                            continue
+                        for inc in inc_re.findall(txt):
+                            base = os.path.basename(inc)
+                            if base in local_h:
+                                need = True
+                                break
+                        if need:
+                            break
+
+                if not need:
+                    continue
+
+                try:
+                    cur = open(mk, encoding='utf-8', errors='replace').read()
+                except OSError:
+                    continue
+                if 'ccflags-y += -I$(src)' in cur:
+                    continue
+                with open(mk, 'a', encoding='utf-8') as fh:
+                    fh.write('\nccflags-y += -I$(src)\n')
+                added.append(dirpath)
+
+        print('已为 %d 个目录追加 ccflags-y += -I$(src)' % len(added))
+        for d in added[:40]:
+            print('  ', d)
+        if len(added) > 40:
+            print('   ... 另有 %d 个' % (len(added) - 40))
+        PYEOF
+
     - name: Build kernel
       run: |
         cd kernel-op6
