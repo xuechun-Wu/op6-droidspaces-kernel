@@ -29,6 +29,9 @@ on:
           - 'On'
         default: 'Off'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -587,3 +590,49 @@ jobs:
         name: build-log-lineage
         path: kernel-op6/build.log
         if-no-files-found: warn
+
+    - name: Publish release
+      # 只在成功时发布。artifact 默认 90 天过期，release 是永久的，
+      # 而且手机端直接点链接就能下，不用登录 Actions 页面。
+      if: success()
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -e
+        cd kernel-op6
+        ZIP=AnyKernel3-op6-droidspaces-4.9.179.zip
+        [ -f "$ZIP" ] || { echo "::error::找不到 $ZIP"; exit 1; }
+
+        # 版本号用 run number，重复运行不会互相覆盖
+        TAG="droidspaces-4.9.179-r${{ github.run_number }}"
+        REL=$(cat include/config/kernel.release)
+        SIZE=$(stat -c%s "$ZIP")
+        SHA=$(sha256sum "$ZIP" | cut -d' ' -f1)
+
+        cat > /tmp/notes.md <<EOF
+        OnePlus 6 (enchilada) 内核，支持 Droidspaces 容器。
+
+        | 项 | 值 |
+        |---|---|
+        | 内核版本 | \`$REL\` |
+        | 基线源码 | LineageOS android_kernel_oneplus_sdm845 @ lineage-17.1（SUBLEVEL 改回 179） |
+        | 工具链 | GCC 4.9 (LineageOS prebuilts) |
+        | 包大小 | $SIZE 字节 |
+        | SHA256 | \`$SHA\` |
+
+        **刷入方式**：TWRP 或其它 recovery 直接刷这个 zip，只动 boot 分区，
+        dtbo 分区保持原厂不动（基表已带 \`__symbols__\`，原厂 dtbo 可直接叠加）。
+
+        **刷前务必备份 boot 分区**，出问题可用原厂 boot.img 回退。
+
+        > 本包仅在编译层面验证通过（vermagic 精确为 4.9.179-perf+、
+        > dtb 已附加且含 __symbols__），尚未在真机上验证开机。
+        EOF
+
+        gh release create "$TAG" "$ZIP" \
+          --repo "${{ github.repository }}" \
+          --title "Droidspaces Kernel 4.9.179 for OnePlus 6 ($TAG)" \
+          --notes-file /tmp/notes.md \
+          || { echo "::error::release 创建失败"; exit 1; }
+
+        echo "已发布: https://github.com/${{ github.repository }}/releases/tag/$TAG"
