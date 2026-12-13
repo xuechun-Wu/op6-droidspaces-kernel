@@ -492,10 +492,11 @@ jobs:
         # 必须显式指定目标 Image.gz-dtb，不能裸 make：
         #   arch/arm64/Makefile 里 KBUILD_IMAGE 由
         #   CONFIG_BUILD_ARM64_KERNEL_COMPRESSION_GZIP 决定，默认目标是
-        #   $(KBUILD_IMAGE)-dtb。defconfig 没写这个 choice，靠 olddefconfig
-        #   取默认值，一旦落到 UNCOMPRESSED 分支，裸 make 只会产出
-        #   Image-dtb（未压缩），而一加 6 的 boot.img 要的是 Image.gz-dtb。
-        #   直接点名目标，与 choice 无关，也顺带少编一个 12MB 的 Image-dtb。
+        #   $(KBUILD_IMAGE)-dtb。enchilada_defconfig 里没有这一项，靠
+        #   olddefconfig 落 Kconfig 的默认值（默认恰是 GZIP）才碰巧正确。
+        #   一旦上游改了默认值或有人打开 UNCOMPRESSED，裸 make 只会产出
+        #   未压缩的 Image-dtb，后面校验 Image.gz-dtb 那步才发现，白等一轮。
+        #   直接点名目标，就不再依赖这个默认值。
         make ARCH=arm64 \
           CROSS_COMPILE=aarch64-linux-android- \
           CROSS_COMPILE_ARM32=arm-linux-androideabi- \
