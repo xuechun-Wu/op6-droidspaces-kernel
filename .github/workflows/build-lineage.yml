@@ -355,98 +355,61 @@ jobs:
           exit 1
         fi
 
-    - name: Resolve extra include paths
+    - name: Fix local angle-bracket includes
       run: |
         cd kernel-op6
-        # 这棵树有大量 .c 用尖括号包含**同目录**的头文件：
-        #   drivers/bluetooth/btfm_slim.c:26  #include <btfm_slim.h>
-        #   techpack/audio/asoc/sdm845.c:32   #include <device_event.h>
-        # 尖括号不搜索"当前文件所在目录"，只能靠命令行显式给出。
+        # ── 这棵树的一批代码用尖括号包含「相对自己所在目录」的头文件 ──
+        #   drivers/bluetooth/btfm_slim.c     #include <btfm_slim.h>
+        #   drivers/usb/gadget/configfs.c     #include <function/u_ncm.h>
+        #   techpack/audio/asoc/sdm845.c      #include <device_event.h>
+        # 尖括号不搜索"当前文件所在目录"，裸 make 必然报找不到。
         #
-        # 为什么这里用 -idirafter 而不是 -I（第 16 轮的血的教训）：
-        #   -I 会插到搜索链前面，把模块自己 Makefile 里 ccflags-y 的 -I 顶掉。
-        #   第 16 轮本脚本给 drivers/media/platform/msm/camera_v2/common 生成
-        #   了 -I，而该目录躺着一份旧版 cam_smmu_api.h（没有
-        #   enum cam_smmu_region_id），于是 camera_oneplus 的代码全部命中旧头：
-        #     cam_mem_mgr_api.h:51: error: field 'region' has incomplete type
-        #   -idirafter 的目录永远排在所有 -I / -isystem 之后，只能兜底补位，
-        #   不可能遮蔽任何已有路径，语义上正是我们要的。
-        python3 "$GITHUB_WORKSPACE/.github/scripts/gen_inc.py" . \
-          > /tmp/inc_relative.txt 2> /tmp/inc_diag.txt || {
-            echo "::error::头文件索引脚本执行失败"
-            cat /tmp/inc_diag.txt
+        # 为什么不再用 -I / -idirafter 补路径（前 17 轮的教训）：
+        #   生成 -I 列表是"猜"，加少了找不到头（第 17 轮 u_ncm.h），
+        #   加多了会把模块自己 Makefile 指定的正确路径顶掉（第 16 轮
+        #   cam_smmu_api.h 被旧版遮蔽，enum cam_smmu_region_id 消失）。
+        #   两个方向都是坑，靠一轮一轮编译去试，每轮 5 分钟。
+        #
+        # 现在的做法是改写法而不是补路径：
+        #   只要目标文件相对该文件所在目录**真实存在**，
+        #   把 <x.h> 改成 "x.h" 就必然正确——引号形式先搜自身目录，
+        #   找不到仍会走原来的 -I 链，是尖括号形式的严格超集，改不坏。
+        #   "在不在"问文件系统就行，不需要猜任何东西。
+        #
+        # 判定例子（已验证）：
+        #   <btfm_slim.h>         同目录存在        -> 改
+        #   <function/u_ncm.h>    相对路径存在      -> 改（带斜杠也支持）
+        #   <net/foo.h>           相对路径不存在    -> 不改（不误伤 powerpc）
+        #   <linux/module.h>      相对路径不存在    -> 不改（不误伤标准头）
+        #   <stddef.h>            编译器内置        -> 不改
+        python3 "$GITHUB_WORKSPACE/.github/scripts/fix_include.py" . \
+          2> /tmp/fixinc_diag.txt || {
+            echo "::error::include 改写脚本执行失败"
+            cat /tmp/fixinc_diag.txt
             exit 1
           }
+        echo "--- include 改写结果 ---"
+        cat /tmp/fixinc_diag.txt
 
-        echo "--- 索引结果 ---"
-        cat /tmp/inc_diag.txt
-
-        # 转成绝对路径：Kbuild 递归进子目录编译时工作目录会变，
-        # 相对路径会被解析成子目录而不是源码根。
-        ABS=""
-        n=0
-        for d in $(cat /tmp/inc_relative.txt); do
-          ABS="$ABS -idirafter $PWD/$d"
-          n=$((n + 1))
-        done
-
-        # ── 兜底 2：camera_oneplus 模块自己 Makefile 里出现过的 -I 路径 ──
-        # camera_oneplus 的 13 个子模块里只有 9 个在自己的 Makefile 写了
-        #   ccflags-y += -Idrivers/media/platform/msm/camera_oneplus/cam_smmu
-        # 剩下的 cam_cpas / cam_sensor_module / cam_sync 没写。
-        # 而 cam_req_mgr/cam_mem_mgr_api.h 内部还有
-        #   #include "cam_smmu_api.h"
-        # 同目录没有这个头，于是落到搜索路径上——之前被 -I 顶到旧树上，
-        # 剔掉死树之后这些模块会直接报 "No such file or directory"。
-        #
-        # 所以把整棵 camera_oneplus 的 Makefile 里出现过的 -I 路径再兜底一遍。
-        # 这些都是 -idirafter：模块自己的 -I 依然优先，兜底只补缺口，
-        # 不可能遮蔽任何路径，加到多少都不会反噬。
-        cam_n=0
-        while IFS= read -r p; do
-          [ -n "$p" ] || continue
-          [ -d "$PWD/$p" ] || continue
-          ABS="$ABS -idirafter $PWD/$p"
-          n=$((n + 1))
-          cam_n=$((cam_n + 1))
-        done < <(grep -rhoE -- '-I[[:space:]]?(drivers|techpack)/[A-Za-z0-9_./+-]+' \
-                   --include='Makefile' --include='Kbuild' \
-                   drivers/media/platform/msm/camera_oneplus 2>/dev/null \
-                 | sed -E 's/^-I[[:space:]]*//' | sort -u)
-        echo "已追加 camera_oneplus 模块自带路径 $cam_n 个（-idirafter 兜底）"
-
-        echo "--- 生成的兜底搜索目录: $n 个 ---"
-        if [ "$n" -eq 0 ]; then
-          echo "::error::未生成任何搜索目录，规则可能失效"
+        # 抽样确认关键点：第 17 轮挂掉的那处必须已被改写
+        echo "--- 抽样 ---"
+        grep -n 'include' drivers/usb/gadget/configfs.c | sed -n '1,8p'
+        grep -n 'include' drivers/bluetooth/btfm_slim.c | sed -n '1,6p'
+        if grep -q '#include <function/u_ncm.h>' drivers/usb/gadget/configfs.c; then
+          echo "::error::function/u_ncm.h 未被改写，脚本判定失效"
           exit 1
         fi
-        # 规则是「尖括号包含的目标头文件就在同目录」，天然精确：
-        # 全树此类目录通常只有几十个。上限设 400 只防脚本失控，
-        # 不作为正确性判断依据（真正以能否编译通过为准）。
-        if [ "$n" -gt 400 ]; then
-          echo "::warning::兜底目录偏多($n)，可能影响编译，但不中止"
-        fi
 
-        # 不应再加「源码根」到搜索路径：
-        # 之前加过 -I$SRCROOT 想解决 TRACE_INCLUDE_PATH . 的问题，实测无效——
-        # 宏展开出的是 "./mdss_pll_trace.h"，这个 "." 相对**编译期工作目录**
-        # 解析，加 -I 源码根只会把它拼成 <源码根>/./x.h，仍然是错的文件。
-        # 真正的解法是下面逐文件改写宏，所以这里不再加源码根。
-
-        # 把 TRACE_INCLUDE_PATH . 改写成该头文件**自己所在目录**
-        # 的绝对路径。
+        # ── trace 头文件的 TRACE_INCLUDE_PATH 改写（与上面无关，仍然必需）──
+        # include/trace/define_trace.h 会把它展开成
+        #     #include <TRACE_INCLUDE_PATH/TRACE_INCLUDE_FILE.h>
+        # 源码里写 "." 的本意是"和自己的 .h 同目录"，但宏展开后 "." 相对
+        # **编译期工作目录**解析，不是头文件所在目录，必然找错。
+        # 所以逐文件把 "." 换成该头文件自己所在目录的绝对路径。
+        # （尖括号里放绝对路径是合法的，因此这条不依赖任何 -I。）
         #
-        # 原理：include/trace/define_trace.h 会把它展开成
-        #     #include "<TRACE_INCLUDE_PATH>/<TRACE_INCLUDE_FILE>.h"
-        # 源码里写 "." 的本意就是"和自己的 .h 同目录"，因为
-        #     mdss_pll_trace.h 在 drivers/clk/qcom/mdss/ 下，
-        #     TRACE_INCLUDE_FILE = mdss_pll_trace
-        # 拼出来应是 drivers/clk/qcom/mdss/mdss_pll_trace.h。
-        #
-        # 之前误改成源码根，导致
-        #     arch/arm64/kernel/trace-events-emulation.h
-        # 被拼成 <源码根>/trace-events-emulation.h 而报找不到。
-        # 每个文件必须指向各自的目录，不能统一指向源码根。
+        # 注意不能统一换成源码根：arch/arm64/kernel/trace-events-emulation.h
+        # 会被拼成 <源码根>/trace-events-emulation.h 而报找不到。
         cnt=0
         while IFS= read -r f; do
           [ -f "$f" ] || continue
@@ -457,12 +420,8 @@ jobs:
                    --include='*.h' drivers techpack sound net fs block kernel \
                    mm security crypto ipc lib arch/arm64 2>/dev/null)
         echo "已改写 $cnt 个 trace 头文件（各自指向自身目录）"
-
-        echo "--- 抽查 ---"
         grep -n "define TRACE_INCLUDE_PATH" drivers/clk/qcom/mdss/mdss_pll_trace.h \
-             arch/arm64/kernel/trace-events-emulation.h drivers/hid/hid-trace.h 2>/dev/null
-        echo "$ABS" > /tmp/inc_abs.txt
-        echo "$ABS" | tr ' ' '\n' | grep -v '^$' | head -40
+             arch/arm64/kernel/trace-events-emulation.h 2>/dev/null || true
 
     - name: Build kernel
       run: |
@@ -482,12 +441,10 @@ jobs:
         # ③ HOSTCFLAGS 带 -fcommon：影响的是宿主编译器 gcc-11，
         #    gcc 10+ 默认 -fno-common 会让 scripts/dtc 的 yylloc 重复定义。
         #    4.9 的 HOSTCFLAGS 是 := 赋值，必须连默认值一起带上。
-        # ④ KCFLAGS 传入上一步生成的头文件兜底搜索路径。KCFLAGS 会被追加进
-        #    KBUILD_CFLAGS，只影响目标代码编译，不影响宿主工具。
+        # ④ 不再传任何 -I / -idirafter：本地相对 include 已在上一步
+        #    改写成引号形式，靠 C 语言自身的搜索规则解决，无需外部路径。
+        #    （KCFLAGS 会排在模块 ccflags-y 之前，传 -I 反而有遮蔽风险。）
         touch .scmversion
-
-        INC=$(cat /tmp/inc_abs.txt)
-        echo "KCFLAGS 追加的搜索目录: $(echo $INC | tr ' ' '\n' | grep -c -- '-idirafter' || true) 个"
 
         # 必须显式指定目标 Image.gz-dtb，不能裸 make：
         #   arch/arm64/Makefile 里 KBUILD_IMAGE 由
@@ -502,7 +459,6 @@ jobs:
           CROSS_COMPILE_ARM32=arm-linux-androideabi- \
           CC=aarch64-linux-android-gcc \
           HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
-          KCFLAGS="$INC" \
           -j$(nproc) \
           Image.gz-dtb 2>&1 | tee build.log
 
