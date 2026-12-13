@@ -422,17 +422,39 @@ jobs:
           echo "::warning::-I 数量偏多($n)，可能影响编译，但不中止"
         fi
 
-        # 必须额外加 -I$PWD（内核源码根目录）：
+        # 必须额外加内核源码根目录到 -I：
         # 部分 trace 头文件写了
         #     #define TRACE_INCLUDE_PATH .
         #     #define TRACE_INCLUDE_FILE mdss_pll_trace
         # 于是 include/trace/define_trace.h 会展开成
         #     #include "./mdss_pll_trace.h"
-        # 这个 "." 是相对编译期工作目录（即源码根）解析的，
-        # 没有 -I. 就会报 "fatal error: ./mdss_pll_trace.h: No such file"。
-        ABS="-I$PWD $ABS"
+        # 这个 "." 相对编译期工作目录（即源码根）解析，
+        # 没有 -I 指向源码根就会报 "fatal error: ./mdss_pll_trace.h"。
+        #
+        # 注意两点，否则 -I 不会生效：
+        # ① 必须用绝对路径。Kbuild 递归进子目录编译时工作目录会变，
+        #    相对路径 "." 会被解析成子目录而非源码根。
+        # ② 不能用 $PWD，用它拿到的可能是软链或非预期目录；
+        #    这里直接用 $GITHUB_WORKSPACE/kernel-op6 这个确定值。
+        SRCROOT="$GITHUB_WORKSPACE/kernel-op6"
+        [ -d "$SRCROOT" ] || { echo "::error::源码根不存在: $SRCROOT"; exit 1; }
+        ABS="-I$SRCROOT $ABS"
         n=$((n + 1))
-        echo "已追加 -I$PWD（供 TRACE_INCLUDE_PATH . 使用），合计 $n 个"
+        echo "已追加 -I$SRCROOT（供 TRACE_INCLUDE_PATH . 使用），合计 $n 个"
+
+        # 双保险：把 TRACE_INCLUDE_PATH . 直接改写成源码根绝对路径。
+        # 只靠 -I 不够稳——Kbuild 的 $(CFLAGS) 在 include/trace 的
+        # 展开顺序上未必能命中；直接改宏值最可靠。
+        # 只改值为 "." 的行，其余（如 dsp/ 之类子目录值）原样保留。
+        cnt=0
+        for f in $(grep -rlE '^[[:space:]]*#[[:space:]]*define[[:space:]]+TRACE_INCLUDE_PATH[[:space:]]+\.[[:space:]]*$' \
+                     --include='*.h' drivers techpack sound net fs block kernel \
+                     mm security crypto ipc lib arch/arm64 2>/dev/null); do
+          sed -i -E "s|^([[:space:]]*#[[:space:]]*define[[:space:]]+TRACE_INCLUDE_PATH)[[:space:]]+\.[[:space:]]*\$|\1 $SRCROOT|" "$f"
+          cnt=$((cnt + 1))
+        done
+        echo "已改写 $cnt 个 trace 头文件的 TRACE_INCLUDE_PATH 为 $SRCROOT"
+        grep -rn "define TRACE_INCLUDE_PATH" --include='*.h' drivers/clk/qcom/mdss | head -3
         echo "$ABS" > /tmp/inc_abs.txt
         echo "$ABS" | tr ' ' '\n' | grep -v '^$' | head -40
 
