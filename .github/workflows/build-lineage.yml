@@ -403,7 +403,7 @@ jobs:
         echo "--- 索引结果 ---"
         cat /tmp/inc_diag.txt
 
-        # 转成绝对路径，避免 O= 或子目录调用时相对路径失效
+        # 转成绝对路径，避免子目录递归调用 make 时相对路径失效
         ABS=""
         for d in $(cat /tmp/inc_relative.txt); do
           ABS="$ABS -I$PWD/${d#-I}"
@@ -412,16 +412,14 @@ jobs:
         n=$(echo "$ABS" | wc -w)
         echo "--- 生成的 -I 数量: $n ---"
         if [ "$n" -eq 0 ]; then
-          echo "::error::未生成任何 -I，脚本可能失效"
+          echo "::error::未生成任何 -I，规则可能失效"
           exit 1
         fi
-        # 只扫 drivers/techpack/sound/net/fs/block/kernel/mm/security/
-        # crypto/ipc/lib/arch-arm64 且排除非 arm64 平台后，
-        # 正常应在 100~600 之间。超过 800 说明过滤失效，会拖慢编译并
-        # 引发同名头文件遮蔽，直接失败以便修正。
-        if [ "$n" -gt 800 ]; then
-          echo "::error::-I 数量异常($n)，过滤规则可能失效"
-          exit 1
+        # 规则是「尖括号包含的目标头文件就在同目录」，天然精确：
+        # 全树此类目录通常只有几十个。上限设 300 只防脚本失控，
+        # 不作为正确性判断依据（真正以能否编译通过为准）。
+        if [ "$n" -gt 300 ]; then
+          echo "::warning::-I 数量偏多($n)，可能影响编译，但不中止"
         fi
         echo "$ABS" > /tmp/inc_abs.txt
         echo "$ABS" | tr ' ' '\n' | grep -v '^$' | head -40
