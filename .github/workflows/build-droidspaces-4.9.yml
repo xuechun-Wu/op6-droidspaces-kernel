@@ -402,11 +402,16 @@ jobs:
             -j$(nproc) 2>&1 | tee build.log
         else
           export PATH="$GITHUB_WORKSPACE/ndk-gcc/bin:$PATH"
+          # CC 必须显式指定以绕过 scripts/gcc-wrapper.py：
+          # 该包装器是 Python 2 语法（print >> sys.stderr），
+          # 在 Ubuntu 22.04 的 Python 3 下会 TypeError 而中断编译。
+          # 它本身只是个"警告门禁"，绕过不影响产物。
+          #
           # HOSTCFLAGS 必须带 -fcommon：GCC 10+ 默认 -fno-common，
           # 会导致 scripts/dtc 的 yylloc 重复定义而链接失败。
-          # 这里保留 4.9 Makefile 的默认值并追加 -fcommon。
           make ARCH=arm64 \
             CROSS_COMPILE=aarch64-linux-android- \
+            CC=aarch64-linux-android-gcc \
             HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
             -j$(nproc) 2>&1 | tee build.log
         fi
