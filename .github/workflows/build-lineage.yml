@@ -371,8 +371,15 @@ jobs:
         PYEOF
 
         echo "--- 校验补丁 2 ---"
-        grep -rn "kernfs_create_link(cgrp->kn" kernel/cgroup.c kernel/cgroup/cgroup.c 2>/dev/null \
-          || { echo "::error::补丁 2 未生效"; exit 1; }
+        # 注意：不能用 grep -r，-r 会输出 "file:行:内容" 而 -rn 与单文件
+        # 参数下行为不一致；这里只需要判断文件里是否存在该字符串。
+        if grep -q "kernfs_create_link(cgrp->kn" kernel/cgroup.c 2>/dev/null; then
+          grep -n "kernfs_create_link(cgrp->kn" kernel/cgroup.c
+          echo "OK: 补丁 2 已生效"
+        else
+          echo "::error::补丁 2 未生效"
+          exit 1
+        fi
 
     - name: Build kernel
       run: |
