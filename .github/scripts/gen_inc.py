@@ -1,28 +1,35 @@
 #!/usr/bin/env python3
-"""生成内核编译所需的额外 -I 路径。
+"""为「用尖括号包含同目录头文件」的目录生成 -I 参数。
 
-背景
+为什么需要这个
+--------------
+这棵树里有一部分 .c 用尖括号形式包含**同目录**的头文件：
+
+    drivers/bluetooth/btfm_slim.c:26   #include <btfm_slim.h>
+    techpack/audio/asoc/sdm845.c:32    #include <device_event.h>
+
+C 语言规则里，`#include <x.h>` 不搜索"当前文件所在目录"，只搜索 -I 指定
+的路径和系统路径；只有 `#include "x.h"` 才先搜当前目录。所以这类代码
+除非构建系统额外传 -I，否则必然报 "No such file or directory"。
+
+LineageOS / 原厂 OTA 构建时会补这些路径（例如 techpack/audio/Makefile
+自己加了 -I techpack/audio/include），但直接裸 make 不会。
+
+做法
 ----
-这棵树里部分 .c 用尖括号包含非标准路径下的头文件：
+不做全树引用推导——那会因为 <net/foo.h> 之类的子目录 include 命中
+arch/powerpc/net/foo.h 而误加几百个无关 -I，反而造成同名头文件遮蔽。
 
-    drivers/bluetooth/btfm_slim.c:26   #include <btfm_slim.h>     (同目录)
-    techpack/audio/asoc/sdm845.c:32    #include <device_event.h>  (同目录)
+只做一件事：找出所有「尖括号包含的目标头文件就在该 .c 同目录」的
+目录，把这些目录加进 -I。这个规则天然精确，不会误伤：
 
-尖括号形式不搜索"当前文件所在目录"，只能靠 -I 显式给出。
-LineageOS/原厂的构建脚本会补这些路径（techpack/audio/Makefile 自己就
-加了 -I techpack/audio/include），裸 make 不会，所以必须补。
+    drivers/bluetooth/btfm_slim.c 引用了 <btfm_slim.h>，
+    而 btfm_slim.h 确实在 drivers/bluetooth/ 下 → 加 -Idrivers/bluetooth
 
-设计原则
---------
-1. 只扫真正参与 arm64 编译的子树（SCAN_ROOTS），不碰其它架构。
-2. 只采纳落在这棵树里、且不在排除列表的目录，杜绝把
-   arch/powerpc/net 之类当成 <net/foo.h> 的目标。
-3. 子目录形式的 include（<dsp/audio_notifier.h>）只在候选中
-   挑「与引用方路径最接近」的那个，避免后缀匹配误伤。
-4. 同目录命中的目录排在最前（权重 +1000），保证同名头文件不被遮蔽。
+    arch/powerpc/net/foo.c 引用了 <foo.h>，
+    但 foo.c 所在目录没有 foo.h → 不加
 
-输出：一行空格分隔的 "-Idir ..."，按优先级降序。
-诊断信息走 stderr。
+输出：一行空格分隔的 -Idir，按命中次数降序。
 """
 import os
 import re
@@ -31,192 +38,64 @@ import collections
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else '.'
 
-SKIP_TOP = {'.git', 'Documentation', 'tools', 'samples', 'usr', 'virt',
-            'scripts', 'certs', 'firmware', 'KernelSU'}
-
-# 参与 arm64 编译的子树
+# 只扫参与 arm64 编译的子树，减少无关遍历
 SCAN_ROOTS = ('drivers', 'techpack', 'sound', 'net', 'fs', 'block',
               'kernel', 'mm', 'security', 'crypto', 'ipc', 'lib',
               'arch/arm64')
 
-# 明确排除：非 arm64 平台或本配置不会编译的代码
-SKIP_SUB = (
-    'arch/arm/', 'arch/powerpc/', 'arch/x86/', 'arch/mips/',
-    'arch/s390/', 'arch/sparc/', 'arch/ia64/', 'arch/alpha/',
-    'arch/arc/', 'arch/avr32/', 'arch/blackfin/', 'arch/c6x/',
-    'arch/cris/', 'arch/frv/', 'arch/h8300/', 'arch/hexagon/',
-    'arch/m32r/', 'arch/m68k/', 'arch/metag/', 'arch/microblaze/',
-    'arch/mn10300/', 'arch/nios2/', 'arch/openrisc/', 'arch/parisc/',
-    'arch/sh/', 'arch/tile/', 'arch/um/', 'arch/unicore32/',
-    'arch/xtensa/', 'arch/score/',
-    'drivers/uwb/', 'drivers/gpu/drm/nouveau/', 'drivers/gpu/drm/radeon/',
-    'drivers/gpu/drm/amd/', 'drivers/gpu/drm/i915/',
-    'drivers/staging/', 'drivers/infiniband/', 'drivers/scsi/',
-    'drivers/mtd/', 'drivers/media/dvb-frontends/', 'drivers/media/pci/',
-    'drivers/net/wireless/ath/ath6kl/',
-    'sound/soc/blackfin/', 'sound/soc/sh/', 'sound/soc/pxa/',
-    'sound/soc/omap/', 'sound/soc/kirkwood/', 'sound/soc/davinci/',
-)
+SKIP_TOP = {'.git', 'Documentation', 'tools', 'samples', 'usr', 'virt',
+            'scripts', 'certs', 'firmware'}
 
-# 编译器内置头 / 构建期生成的头，不靠 -I 解决
-IGNORE_INC = {
-    'stdarg.h', 'stddef.h', 'stdbool.h', 'stdint.h', 'stdatomic.h',
-    'linux/version.h', 'linux/utsrelease.h', 'generated/autoconf.h',
-    'generated/utsrelease.h', 'generated/compile.h',
-    'asm/mach-types.h', 'asm/sizes.h',
-}
+# 编译器内置头，永远不该靠 -I 找
+IGNORE = {'stdarg.h', 'stddef.h', 'stdbool.h', 'stdint.h', 'stdatomic.h'}
 
-inc_re = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
+inc_re = re.compile(r'^\s*#\s*include\s*<([^>"]+)>', re.M)
 
+hits = collections.Counter()
+detail = []
 
-def in_scan_roots(d):
-    return any(d == r or d.startswith(r + '/') for r in SCAN_ROOTS)
+for top in SCAN_ROOTS:
+    base = os.path.join(SRC, top)
+    if not os.path.isdir(base):
+        continue
+    for dp, dn, fn in os.walk(base):
+        dn[:] = [x for x in dn if x != '.git']
+        rel = os.path.relpath(dp, SRC).replace('\\', '/')
+        files = set(fn)
 
-
-def is_skipped(d):
-    return any(d == s.rstrip('/') or d.startswith(s) for s in SKIP_SUB)
-
-
-def is_std_dir(d):
-    """该目录是否已在标准头文件搜索路径里。"""
-    if d in ('', '.'):
-        return True
-    parts = d.split('/')
-    if parts[0] == 'include':
-        return True
-    if len(parts) >= 3 and parts[0] == 'arch' and parts[2] == 'include':
-        return True
-    if 'include' in parts:
-        return True
-    return False
-
-
-def usable(d):
-    """该目录是否值得加进 -I。"""
-    if d in ('', '.'):
-        return False
-    # 不能把 SCAN_ROOTS 的根目录本身加进来：
-    # <scsi/scsi.h> 会在 drivers/scsi 命中，去掉后缀就剩 "drivers"，
-    # 把整个 drivers/ 塞进搜索路径会造成大量同名头文件遮蔽。
-    if d in SCAN_ROOTS:
-        return False
-    return (in_scan_roots(d)
-            and not is_skipped(d)
-            and not is_std_dir(d))
-
-
-def walk_all(root):
-    """索引头文件用：范围要广，避免漏掉可被引用的头文件。"""
-    for dp, dn, fn in os.walk(root):
-        rel = os.path.relpath(dp, root).replace('\\', '/')
-        if rel == '.':
-            dn[:] = [x for x in dn if x not in SKIP_TOP and x != '.git']
-            rel = ''
-        else:
-            dn[:] = [x for x in dn if x != '.git']
-        yield rel, fn
-
-
-def walk_src(root):
-    """找出引用关系用：只扫参与编译的子树。"""
-    for top in SCAN_ROOTS:
-        base = os.path.join(root, top)
-        if not os.path.isdir(base):
-            continue
-        for dp, dn, fn in os.walk(base):
-            rel = os.path.relpath(dp, root).replace('\\', '/')
-            dn[:] = [x for x in dn if x != '.git']
-            if is_skipped(rel):
-                dn[:] = []
+        for f in fn:
+            if not f.endswith(('.c', '.h')):
                 continue
-            yield rel, fn
-
-
-# ── 1. 头文件索引：basename -> {所在目录} ──
-index = collections.defaultdict(set)
-for rel, fn in walk_all(SRC):
-    for f in fn:
-        if f.endswith('.h'):
-            index[f].add(rel)
-print('索引头文件 %d 个唯一文件名' % len(index), file=sys.stderr)
-
-# ── 2. 逐文件解析 #include，收集需要的 -I ──
-need = collections.Counter()
-unresolved = collections.Counter()
-n_files = 0
-
-for rel, fn in walk_src(SRC):
-    for f in fn:
-        if not f.endswith(('.c', '.h')):
-            continue
-        n_files += 1
-        path = os.path.join(SRC, rel, f) if rel else os.path.join(SRC, f)
-        try:
-            text = open(path, encoding='utf-8', errors='replace').read()
-        except OSError:
-            continue
-
-        for m in inc_re.finditer(text):
-            name = m.group(1)
-            if name in IGNORE_INC:
+            p = os.path.join(dp, f)
+            try:
+                text = open(p, encoding='utf-8', errors='replace').read()
+            except OSError:
                 continue
 
-            # 以 ../ 或 ./ 开头的相对引用：直接按引用方目录解析
-            if name.startswith(('../', './')):
-                tgt = os.path.normpath(os.path.join(rel, os.path.dirname(name)))
-                tgt = tgt.replace('\\', '/')
-                if tgt.startswith('..'):
+            for m in inc_re.finditer(text):
+                name = m.group(1)
+                if name in IGNORE:
                     continue
-                if usable(tgt):
-                    need[tgt] += 1
-                continue
-
-            sub = os.path.dirname(name)
-            base = os.path.basename(name)
-            cands = index.get(base)
-            if not cands:
-                unresolved['%s (未找到)' % name] += 1
-                continue
-
-            best = None
-            best_score = -1
-            for c in cands:
-                if sub:
-                    # 候选目录必须以 /sub 结尾，才可能是 <sub/base> 的目标
-                    if not (c == sub or c.endswith('/' + sub)):
-                        continue
-                    inc = c[:-len(sub)].rstrip('/') if len(c) > len(sub) else ''
-                else:
-                    inc = c
-                if not usable(inc):
+                # 只看「不带子目录」的名字：这种情况才可能是同目录头文件。
+                # 带子目录的（<dsp/xxx.h>）由库自己的 Makefile 负责。
+                if '/' in name:
                     continue
-                # 与引用方目录的公共前缀越长越可信，避免后缀匹配误伤
-                score = 0
-                a, b = rel.split('/'), inc.split('/')
-                for x, y in zip(a, b):
-                    if x != y:
-                        break
-                    score += 1
-                if score > best_score:
-                    best_score = score
-                    best = (inc, c == rel)
+                if name in files and name != f:
+                    # 目标就在同目录 → 该目录需要 -I
+                    hits[rel] += 1
+                    detail.append('%s/%s -> <%s>' % (rel, f, name))
 
-            if best is None:
-                unresolved['%s (无可用目录)' % name] += 1
-                continue
-            inc, same = best
-            need[inc] += 1000 if same else 1
+dirs = [d for d, _ in hits.most_common()]
 
-# ── 3. 输出 ──
-dirs = [d for d, _ in need.most_common()]
-print('扫描 %d 个源文件' % n_files, file=sys.stderr)
-print('需要额外 -I 的目录 %d 个' % len(dirs), file=sys.stderr)
+print('扫描子树: %s' % ', '.join(SCAN_ROOTS), file=sys.stderr)
+print('需要额外 -I 的目录 %d 个（共 %d 处尖括号同目录引用）'
+      % (len(dirs), sum(hits.values())), file=sys.stderr)
 for d in dirs:
-    print('  -I%-52s 权重 %d' % (d, need[d]), file=sys.stderr)
+    print('  -I%-56s %d 处' % (d, hits[d]), file=sys.stderr)
 
-if unresolved:
-    print('未能解析（前 10 条，通常无害）:', file=sys.stderr)
-    for k, v in unresolved.most_common(10):
-        print('  %-58s x%d' % (k, v), file=sys.stderr)
+if detail:
+    print('样例（前 12 条）:', file=sys.stderr)
+    for x in detail[:12]:
+        print('  ' + x, file=sys.stderr)
 
 print(' '.join('-I%s' % d for d in dirs))
