@@ -421,6 +421,18 @@ jobs:
         if [ "$n" -gt 300 ]; then
           echo "::warning::-I 数量偏多($n)，可能影响编译，但不中止"
         fi
+
+        # 必须额外加 -I$PWD（内核源码根目录）：
+        # 部分 trace 头文件写了
+        #     #define TRACE_INCLUDE_PATH .
+        #     #define TRACE_INCLUDE_FILE mdss_pll_trace
+        # 于是 include/trace/define_trace.h 会展开成
+        #     #include "./mdss_pll_trace.h"
+        # 这个 "." 是相对编译期工作目录（即源码根）解析的，
+        # 没有 -I. 就会报 "fatal error: ./mdss_pll_trace.h: No such file"。
+        ABS="-I$PWD $ABS"
+        n=$((n + 1))
+        echo "已追加 -I$PWD（供 TRACE_INCLUDE_PATH . 使用），合计 $n 个"
         echo "$ABS" > /tmp/inc_abs.txt
         echo "$ABS" | tr ' ' '\n' | grep -v '^$' | head -40
 
