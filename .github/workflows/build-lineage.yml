@@ -415,12 +415,16 @@ jobs:
           echo "::error::未生成任何 -I，脚本可能失效"
           exit 1
         fi
-        if [ "$n" -gt 400 ]; then
-          echo "::error::-I 数量异常($n)，请检查脚本"
+        # 只扫 drivers/techpack/sound/net/fs/block/kernel/mm/security/
+        # crypto/ipc/lib/arch-arm64 且排除非 arm64 平台后，
+        # 正常应在 100~600 之间。超过 800 说明过滤失效，会拖慢编译并
+        # 引发同名头文件遮蔽，直接失败以便修正。
+        if [ "$n" -gt 800 ]; then
+          echo "::error::-I 数量异常($n)，过滤规则可能失效"
           exit 1
         fi
         echo "$ABS" > /tmp/inc_abs.txt
-        echo "$ABS" | tr ' ' '\n' | grep -v '^$' | head -30
+        echo "$ABS" | tr ' ' '\n' | grep -v '^$' | head -40
 
     - name: Build kernel
       run: |
