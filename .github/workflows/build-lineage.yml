@@ -440,21 +440,36 @@ jobs:
         [ -d "$SRCROOT" ] || { echo "::error::源码根不存在: $SRCROOT"; exit 1; }
         ABS="-I$SRCROOT $ABS"
         n=$((n + 1))
-        echo "已追加 -I$SRCROOT（供 TRACE_INCLUDE_PATH . 使用），合计 $n 个"
+        echo "已追加 -I$SRCROOT，合计 $n 个"
 
-        # 双保险：把 TRACE_INCLUDE_PATH . 直接改写成源码根绝对路径。
-        # 只靠 -I 不够稳——Kbuild 的 $(CFLAGS) 在 include/trace 的
-        # 展开顺序上未必能命中；直接改宏值最可靠。
-        # 只改值为 "." 的行，其余（如 dsp/ 之类子目录值）原样保留。
+        # 双保险：把 TRACE_INCLUDE_PATH . 改写成该头文件**自己所在目录**
+        # 的绝对路径。
+        #
+        # 原理：include/trace/define_trace.h 会把它展开成
+        #     #include "<TRACE_INCLUDE_PATH>/<TRACE_INCLUDE_FILE>.h"
+        # 源码里写 "." 的本意就是"和自己的 .h 同目录"，因为
+        #     mdss_pll_trace.h 在 drivers/clk/qcom/mdss/ 下，
+        #     TRACE_INCLUDE_FILE = mdss_pll_trace
+        # 拼出来应是 drivers/clk/qcom/mdss/mdss_pll_trace.h。
+        #
+        # 之前误改成源码根，导致
+        #     arch/arm64/kernel/trace-events-emulation.h
+        # 被拼成 <源码根>/trace-events-emulation.h 而报找不到。
+        # 每个文件必须指向各自的目录，不能统一指向源码根。
         cnt=0
-        for f in $(grep -rlE '^[[:space:]]*#[[:space:]]*define[[:space:]]+TRACE_INCLUDE_PATH[[:space:]]+\.[[:space:]]*$' \
-                     --include='*.h' drivers techpack sound net fs block kernel \
-                     mm security crypto ipc lib arch/arm64 2>/dev/null); do
-          sed -i -E "s|^([[:space:]]*#[[:space:]]*define[[:space:]]+TRACE_INCLUDE_PATH)[[:space:]]+\.[[:space:]]*\$|\1 $SRCROOT|" "$f"
+        while IFS= read -r f; do
+          [ -f "$f" ] || continue
+          d=$(cd "$(dirname "$f")" && pwd)
+          sed -i -E "s|^([[:space:]]*#[[:space:]]*define[[:space:]]+TRACE_INCLUDE_PATH)[[:space:]]+\.[[:space:]]*\$|\1 $d|" "$f"
           cnt=$((cnt + 1))
-        done
-        echo "已改写 $cnt 个 trace 头文件的 TRACE_INCLUDE_PATH 为 $SRCROOT"
-        grep -rn "define TRACE_INCLUDE_PATH" --include='*.h' drivers/clk/qcom/mdss | head -3
+        done < <(grep -rlE '^[[:space:]]*#[[:space:]]*define[[:space:]]+TRACE_INCLUDE_PATH[[:space:]]+\.[[:space:]]*$' \
+                   --include='*.h' drivers techpack sound net fs block kernel \
+                   mm security crypto ipc lib arch/arm64 2>/dev/null)
+        echo "已改写 $cnt 个 trace 头文件（各自指向自身目录）"
+
+        echo "--- 抽查 ---"
+        grep -n "define TRACE_INCLUDE_PATH" drivers/clk/qcom/mdss/mdss_pll_trace.h \
+             arch/arm64/kernel/trace-events-emulation.h drivers/hid/hid-trace.h 2>/dev/null
         echo "$ABS" > /tmp/inc_abs.txt
         echo "$ABS" | tr ' ' '\n' | grep -v '^$' | head -40
 
