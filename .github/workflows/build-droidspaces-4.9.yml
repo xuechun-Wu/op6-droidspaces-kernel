@@ -485,18 +485,35 @@ jobs:
         echo "--- 校验补丁结果 ---"
         grep -n "kernfs_create_link(cgrp->kn" kernel/cgroup.c || echo "警告: 补丁 2 未生效"
 
+    - name: Fix device tree list
+      run: |
+        cd kernel-op6
+        # sdm845-cdp.dtsi:236 引用 &dsi_r63417_truly_1080_cmd，但该面板节点
+        # 定义在 dsi-panel-r63417-truly-1080p-cmd.dtsi 里却没被 include，
+        # 是 OnePlus OSS 发布中 CDP 开发板的历史缺陷。
+        # CDP 是高通参考板，一加 6 用的是 enchilada，直接剔除 CDP 设备树。
+        MK=arch/arm64/boot/dts/qcom/Makefile
+        cp "$MK" "$MK.bak"
+        sed -i '/^[[:space:]]*sdm845.*-cdp\.dtb/d' "$MK"
+        echo "--- 剔除的 CDP 条目 ---"
+        diff "$MK.bak" "$MK" | grep '^<' || echo "(无)"
+        rm -f "$MK.bak"
+        echo "--- 保留的 sdm845 dtb ---"
+        sed -n '/dtb-$(CONFIG_ARCH_SDM845)/,/^endif/p' "$MK" | head -25
+
     - name: Fix local header include paths
       run: |
         cd kernel-op6
-        # 高通代码大量用 <xxx.h> 引用非标准路径下的头文件，
-        # 并依赖 define_trace.h 的 ./trace.h 相对路径。
-        # 只处理"裸名"include（不含 /），索引排除 include/，
-        # 且只在唯一命中时才加，避免污染标准头路径或选错头文件。
+        # 高通/一加代码大量跨目录引用头文件，且混用 <> 与 "" 两种形式：
+        #   cam_utils/cam_trace.h 用 #include "cam_context.h"（实际在 cam_core/）
+        # 编译 cam_core/*.c 时需要的 -I 来自 cam_core/Makefile，
+        # 因此必须做 2 层传递扫描：源文件 -> 外部头文件 -> 该头文件的依赖。
+        # 索引排除 include/，避免污染标准头文件搜索路径。
         python3 - <<'PYEOF'
         import os, re, collections
 
         ROOTS = ['drivers', 'techpack', 'net', 'sound']
-        inc_re = re.compile(r'^\s*#\s*include\s*<([^>]+)>', re.M)
+        inc_re = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
 
         index = collections.defaultdict(set)
         for root in ROOTS:
@@ -508,6 +525,53 @@ jobs:
                         index[f].add(dp)
         print('索引头文件 %d 个名字（已排除 include/）' % len(index))
 
+        def proximity(c, dp):
+            # 相对路径越短越近，同级优先
+            rel = os.path.relpath(c, dp)
+            return (rel.count(os.sep), rel)
+
+        def scan_dir(dp):
+            """返回编译 dp 下源文件所需的全部 -I 目录"""
+            need = set()
+            seen = set()
+            queue = [os.path.join(dp, f) for f in os.listdir(dp)
+                     if f.endswith(('.c', '.h'))]
+            depth = {f: 0 for f in queue}
+
+            while queue:
+                path = queue.pop()
+                if path in seen or depth[path] > 2:
+                    continue
+                seen.add(path)
+                d = os.path.dirname(path)
+                try:
+                    txt = open(path, encoding='utf-8', errors='replace').read()
+                except OSError:
+                    continue
+
+                for inc in inc_re.findall(txt):
+                    base = os.path.basename(inc)
+                    local = os.path.join(d, base)
+                    if os.path.exists(local):
+                        need.add(d)
+                        if local not in seen and depth[path] < 2:
+                            queue.append(local)
+                            depth[local] = depth[path] + 1
+                        continue
+                    # 跳过带 / 的标准路径式 include
+                    if '/' in inc:
+                        continue
+                    cands = index.get(base)
+                    if not cands:
+                        continue
+                    for c in sorted(cands, key=lambda x: proximity(x, d))[:3]:
+                        need.add(c)
+                        hp = os.path.join(c, base)
+                        if hp not in seen and depth[path] < 2:
+                            queue.append(hp)
+                            depth[hp] = depth[path] + 1
+            return need
+
         touched = 0
         for root in ROOTS:
             if not os.path.isdir(root):
@@ -515,50 +579,32 @@ jobs:
             for dp, dn, fn in os.walk(root):
                 if 'Makefile' not in fn:
                     continue
-                mk = os.path.join(dp, 'Makefile')
-                local = {f for f in fn if f.endswith('.h')}
-                need = set()
-
+                need = scan_dir(dp)
                 # trace 文件需要自身目录（define_trace.h 用 ./trace.h）
                 if any('trace' in f for f in fn):
-                    need.add('$(src)')
-
-                for f in fn:
-                    if not f.endswith(('.c', '.h')):
-                        continue
-                    try:
-                        txt = open(os.path.join(dp, f),
-                                   encoding='utf-8', errors='replace').read()
-                    except OSError:
-                        continue
-                    for inc in inc_re.findall(txt):
-                        # 跳过带 / 的路径式 include：它们本就能通过标准 -I 解析
-                        if '/' in inc:
-                            continue
-                        if inc in local:
-                            need.add('$(src)')
-                            continue
-                        cands = index.get(inc)
-                        # 只在唯一命中时才加，避免选错头文件
-                        if not cands or len(cands) != 1:
-                            continue
-                        c = next(iter(cands))
-                        rel = os.path.relpath(c, dp).replace(os.sep, '/')
-                        need.add('$(src)/' + rel)
-
+                    need.add(dp)
                 if not need:
                     continue
+
+                mk = os.path.join(dp, 'Makefile')
                 try:
                     cur = open(mk, encoding='utf-8', errors='replace').read()
                 except OSError:
                     continue
-                todo = [n for n in sorted(need) if ('-I' + n) not in cur]
+
+                todo = []
+                for c in sorted(need, key=lambda x: proximity(x, dp)):
+                    rel = os.path.relpath(c, dp).replace(os.sep, '/')
+                    flag = '$(src)' if rel == '.' else '$(src)/' + rel
+                    if ('-I' + flag) not in cur:
+                        todo.append(flag)
                 if not todo:
                     continue
+
                 with open(mk, 'a', encoding='utf-8') as fh:
                     fh.write('\n')
-                    for n in todo:
-                        fh.write('ccflags-y += -I%s\n' % n)
+                    for flag in todo:
+                        fh.write('ccflags-y += -I%s\n' % flag)
                 touched += 1
 
         print('已修正 %d 个目录的 include 路径' % touched)
