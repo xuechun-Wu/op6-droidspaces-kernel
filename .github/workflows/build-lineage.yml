@@ -381,10 +381,55 @@ jobs:
           exit 1
         fi
 
+    - name: Resolve extra include paths
+      run: |
+        cd kernel-op6
+        # 这棵树有大量 .c 用尖括号包含非标准路径里的头文件：
+        #   drivers/bluetooth/btfm_slim.c:26  #include <btfm_slim.h>     (同目录)
+        #   techpack/audio/asoc/sdm845.c:32   #include <device_event.h>  (同目录)
+        # 尖括号不搜索"当前文件所在目录"，只能靠 -I 显式给出。
+        # LineageOS/原厂的构建脚本会补这些路径，裸 make 不会。
+        #
+        # 用脚本扫描全树 #include，只把"目标头文件在树里、但目录不属于
+        # 标准搜索路径(include/、arch/*/include/、*/include/)"的目录收进来，
+        # 避免无差别加几十个 -I 造成同名头文件互相遮蔽。
+        python3 "$GITHUB_WORKSPACE/.github/scripts/gen_inc.py" . \
+          > /tmp/inc_relative.txt 2> /tmp/inc_diag.txt || {
+            echo "::error::头文件索引脚本执行失败"
+            cat /tmp/inc_diag.txt
+            exit 1
+          }
+
+        echo "--- 索引结果 ---"
+        cat /tmp/inc_diag.txt
+
+        # 转成绝对路径，避免 O= 或子目录调用时相对路径失效
+        ABS=""
+        for d in $(cat /tmp/inc_relative.txt); do
+          ABS="$ABS -I$PWD/${d#-I}"
+        done
+
+        n=$(echo "$ABS" | wc -w)
+        echo "--- 生成的 -I 数量: $n ---"
+        if [ "$n" -eq 0 ]; then
+          echo "::error::未生成任何 -I，脚本可能失效"
+          exit 1
+        fi
+        if [ "$n" -gt 400 ]; then
+          echo "::error::-I 数量异常($n)，请检查脚本"
+          exit 1
+        fi
+        echo "$ABS" > /tmp/inc_abs.txt
+        echo "$ABS" | tr ' ' '\n' | grep -v '^$' | head -30
+
     - name: Build kernel
       run: |
         cd kernel-op6
         export PATH=$GITHUB_WORKSPACE/gcc49/bin:$GITHUB_WORKSPACE/gcc49-arm/bin:$PATH
+
+        # make 的输出要 tee 到 build.log 留档；不加 pipefail 的话
+        # 管道退出码取 tee 的 0，make 的真失败会被吞掉。
+        set -o pipefail
 
         # ① 空 .scmversion：scripts/setlocalversion 读到就返回空，
         #    不再因为树是 dirty 而追加 "+"。
@@ -395,13 +440,19 @@ jobs:
         # ③ HOSTCFLAGS 带 -fcommon：影响的是宿主编译器 gcc-11，
         #    gcc 10+ 默认 -fno-common 会让 scripts/dtc 的 yylloc 重复定义。
         #    4.9 的 HOSTCFLAGS 是 := 赋值，必须连默认值一起带上。
+        # ④ KCFLAGS 传入上一步生成的头文件搜索路径。KCFLAGS 会被追加进
+        #    KBUILD_CFLAGS，只影响目标代码编译，不影响宿主工具。
         touch .scmversion
+
+        INC=$(cat /tmp/inc_abs.txt)
+        echo "KCFLAGS 追加的 -I 数量: $(echo $INC | wc -w)"
 
         make ARCH=arm64 \
           CROSS_COMPILE=aarch64-linux-android- \
           CROSS_COMPILE_ARM32=arm-linux-androideabi- \
           CC=aarch64-linux-android-gcc \
           HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
+          KCFLAGS="$INC" \
           -j$(nproc) 2>&1 | tee build.log
 
         echo "--- vermagic 校验 ---"
