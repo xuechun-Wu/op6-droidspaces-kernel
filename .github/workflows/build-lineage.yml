@@ -355,60 +355,82 @@ jobs:
           exit 1
         fi
 
-    - name: Fix local angle-bracket includes
+    - name: Normalize cross-directory includes
       run: |
         cd kernel-op6
-        # ── 这棵树的一批代码用尖括号包含「相对自己所在目录」的头文件 ──
-        #   drivers/bluetooth/btfm_slim.c     #include <btfm_slim.h>
-        #   drivers/usb/gadget/configfs.c     #include <function/u_ncm.h>
-        #   techpack/audio/asoc/sdm845.c      #include <device_event.h>
-        # 尖括号不搜索"当前文件所在目录"，裸 make 必然报找不到。
+        # ── 这棵树的两类 include 问题（都源于 CAF 定制）──
         #
-        # 为什么不再用 -I / -idirafter 补路径（前 17 轮的教训）：
-        #   生成 -I 列表是"猜"，加少了找不到头（第 17 轮 u_ncm.h），
-        #   加多了会把模块自己 Makefile 指定的正确路径顶掉（第 16 轮
-        #   cam_smmu_api.h 被旧版遮蔽，enum cam_smmu_region_id 消失）。
-        #   两个方向都是坑，靠一轮一轮编译去试，每轮 5 分钟。
+        # ① 尖括号包含「相对自己能找到」的头（尖括号不搜当前目录）
+        #      drivers/bluetooth/btfm_slim.c   #include <btfm_slim.h>
+        #      drivers/usb/gadget/configfs.c   #include <function/u_ncm.h>
         #
-        # 现在的做法是改写法而不是补路径：
-        #   只要目标文件相对该文件所在目录**真实存在**，
-        #   把 <x.h> 改成 "x.h" 就必然正确——引号形式先搜自身目录，
-        #   找不到仍会走原来的 -I 链，是尖括号形式的严格超集，改不坏。
-        #   "在不在"问文件系统就行，不需要猜任何东西。
+        # ② 头文件里包含「跨目录」的头，搜索基准是这个头自己的目录，
+        #    与包含它的 .c 所在模块的 -I 无关
+        #      cam_utils/cam_trace.h        #include "cam_context.h"   (在 cam_core/)
+        #      cam_req_mgr/cam_mem_mgr_api.h #include "cam_smmu_api.h" (在 cam_smmu/)
+        #    cam_trace.h 被 39 处、跨 5 个模块引用，每个模块 -I 都不同，
+        #    所以这一类**不可能靠补 -I 修好**。
         #
-        # 判定例子（已验证）：
-        #   <btfm_slim.h>         同目录存在        -> 改
-        #   <function/u_ncm.h>    相对路径存在      -> 改（带斜杠也支持）
-        #   <net/foo.h>           相对路径不存在    -> 不改（不误伤 powerpc）
-        #   <linux/module.h>      相对路径不存在    -> 不改（不误伤标准头）
-        #   <stddef.h>            编译器内置        -> 不改
+        # ── 为什么不再补 -I / -idirafter（前 18 轮的实证）──
+        #   * 加少了 -> 找不到头（第 17 轮 function/u_ncm.h）
+        #   * 加多了 -> 把模块自己的 -I 顶掉，命中旧版同名头（第 16 轮
+        #     cam_smmu_api.h 被 camera_v2/common 的旧版遮蔽，enum 消失）
+        #   * KCFLAGS 注入的 -I 在 scripts/Makefile.lib 的 orig_c_flags 里
+        #     排在 ccflags-y **之前**，天生有遮蔽权。
+        #
+        # ── 现在的做法：改成显式相对路径，不参与任何搜索竞争 ──
+        #   引号 include 的搜索基准只跟文件物理位置有关，所以
+        #     cam_utils/cam_trace.h  ->  #include "../cam_core/cam_context.h"
+        #   在"谁包含它"的所有场景下都成立，一次改对 39 处引用。
+        #
+        #   候选选择规则（宁可不改也不乱改）：
+        #     - 排除 include/、arch/*/include/（标准头归 LINUXINCLUDE 管）
+        #     - 排除相机平行变体死树 camera/、camera_v2/、camera_v3/
+        #       （drivers/media/platform/msm/Makefile 里四选一，
+        #         CONFIG_ONEPLUS_DIR_CAMERA=y 时只编 camera_oneplus/）
+        #     - 按"与当前文件公共前缀最长"取最相关
+        #     - 最优解不唯一 -> 跳过并打印清单，不猜
         python3 "$GITHUB_WORKSPACE/.github/scripts/fix_include.py" . \
           2> /tmp/fixinc_diag.txt || {
-            echo "::error::include 改写脚本执行失败"
+            echo "::error::include 归一化脚本执行失败"
             cat /tmp/fixinc_diag.txt
             exit 1
           }
-        echo "--- include 改写结果 ---"
+        echo "--- include 归一化结果 ---"
         cat /tmp/fixinc_diag.txt
 
-        # 抽样确认关键点：第 17 轮挂掉的那处必须已被改写
-        echo "--- 抽样 ---"
-        grep -n 'include' drivers/usb/gadget/configfs.c | sed -n '1,8p'
-        grep -n 'include' drivers/bluetooth/btfm_slim.c | sed -n '1,6p'
-        if grep -q '#include <function/u_ncm.h>' drivers/usb/gadget/configfs.c; then
-          echo "::error::function/u_ncm.h 未被改写，脚本判定失效"
-          exit 1
-        fi
+        # 抽样确认前两轮的坑都已被改写
+        echo "--- 抽样：第 17 轮的坑 ---"
+        grep -n 'u_ncm' drivers/usb/gadget/configfs.c || true
+        echo "--- 抽样：第 16 轮的坑 ---"
+        grep -n 'cam_smmu_api.h' \
+          drivers/media/platform/msm/camera_oneplus/cam_req_mgr/cam_mem_mgr_api.h || true
+        echo "--- 抽样：第 18 轮的坑 ---"
+        grep -n 'cam_context.h' \
+          drivers/media/platform/msm/camera_oneplus/cam_utils/cam_trace.h || true
+
+        # 硬断言：这三处若仍是原样，说明规则失效，直接失败而不是白编一轮
+        for pair in \
+          "drivers/usb/gadget/configfs.c:#include <function/u_ncm.h>" \
+          "drivers/media/platform/msm/camera_oneplus/cam_utils/cam_trace.h:#include \"cam_context.h\"" \
+          "drivers/media/platform/msm/camera_oneplus/cam_req_mgr/cam_mem_mgr_api.h:#include \"cam_smmu_api.h\""; do
+          f="${pair%%:*}"; pat="${pair#*:}"
+          if grep -qF "$pat" "$f" 2>/dev/null; then
+            echo "::error::$f 仍保留未解析的 include: $pat"
+            exit 1
+          fi
+        done
+        echo "OK: 三处历史故障点均已改写"
 
         # ── trace 头文件的 TRACE_INCLUDE_PATH 改写（与上面无关，仍然必需）──
         # include/trace/define_trace.h 会把它展开成
         #     #include <TRACE_INCLUDE_PATH/TRACE_INCLUDE_FILE.h>
         # 源码里写 "." 的本意是"和自己的 .h 同目录"，但宏展开后 "." 相对
         # **编译期工作目录**解析，不是头文件所在目录，必然找错。
-        # 所以逐文件把 "." 换成该头文件自己所在目录的绝对路径。
-        # （尖括号里放绝对路径是合法的，因此这条不依赖任何 -I。）
+        # 所以逐文件把 "." 换成该头文件自己所在目录的绝对路径
+        # （尖括号里放绝对路径合法，因此不依赖任何 -I）。
         #
-        # 注意不能统一换成源码根：arch/arm64/kernel/trace-events-emulation.h
+        # 不能统一换成源码根：arch/arm64/kernel/trace-events-emulation.h
         # 会被拼成 <源码根>/trace-events-emulation.h 而报找不到。
         cnt=0
         while IFS= read -r f; do
