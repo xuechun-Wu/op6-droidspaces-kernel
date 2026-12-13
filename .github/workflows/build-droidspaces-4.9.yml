@@ -75,6 +75,37 @@ jobs:
         unsigned int *opc_boost_tl = NULL;
         EOF
 
+        cat > drivers/oneplus/coretech/uxcore/opchain_define.h <<'EOF'
+        #ifndef _LINUX_OPCHAIN_DEFINE_H
+        #define _LINUX_OPCHAIN_DEFINE_H
+
+        /*
+         * 取自同代 4.19 树 drivers/oneplus/coretech/uxcore/opchain_define.h。
+         * 4.9 树的 fair.c 实际用到 UT_FORE 与 FIRST_BIG_CORE。
+         */
+        #define UX_DEBUG 0
+        #define UTASK 0
+        #define UT_CLK_BASE 0x01
+        #define UT_ETASK 0x02
+        #define UT_LATEST_ONE 0x04
+        #define UT_FORE (UT_CLK_BASE | UT_ETASK)
+
+        #define OP_CLAIM_S -1
+        #define OP_PATH_SLAVE -4
+        #define OP_PATH_CLAIM -3
+        #define OP_PATH_NORMAL -2
+        #define OP_PATH_OCCUPIED -1
+
+        #define MIN_POWER_CPU 0
+        #define ONESEC_NANO 1000000000
+
+        /* SDM845: 大核起始编号 */
+        #define FIRST_BIG_CORE 4
+        #define NUMS_CPU 8
+
+        #endif /* _LINUX_OPCHAIN_DEFINE_H */
+        EOF
+
         cat > drivers/oneplus/coretech/uxcore/opchain_helper.h <<'EOF'
         #ifndef _LINUX_OPCHAIN_HELPER_H
         #define _LINUX_OPCHAIN_HELPER_H
@@ -85,12 +116,12 @@ jobs:
          *
          * 注意 opc_select_path 必须返回负数：fair.c 里
          *   if (fbt_env.op_path >= 0) prev_cpu = fbt_env.op_path;
-         * 返回 0 会把任务钉在 CPU 0，返回 -1 表示"不覆盖"。
+         * 返回 0 会把任务钉在 CPU 0。这里用 OP_PATH_NORMAL(-2)。
          */
         #include <linux/types.h>
         #include <linux/sched.h>
 
-        #define UT_FORE 0
+        #include "opchain_define.h"
 
         static inline bool is_opc_task(struct task_struct *t, int type)
         {
@@ -119,7 +150,7 @@ jobs:
         static inline int opc_select_path(struct task_struct *cur,
         				  struct task_struct *t, int prev_cpu)
         {
-        	return -1;
+        	return OP_PATH_NORMAL;
         }
 
         static inline unsigned long opc_cpu_util(unsigned long util, int cpu,
